@@ -3,7 +3,7 @@
 # Backup lógico do Postgres -> dump em formato custom (comprimido).
 #
 # Uso: ./scripts/backup.sh [--help]
-# Cron (diário às 03:30): 30 3 * * * /opt/lean-monorepo/scripts/backup.sh
+# Cron (diário às 03:30): 30 3 * * * /opt/app/scripts/backup.sh
 #
 # Modos:
 #   RCLONE_BUCKET preenchido -> envia para r2:<bucket>/db/ e remove o dump local.
@@ -17,7 +17,7 @@
 # PBKDF2). Sem a passphrase, o dump sai em texto claro e o script avisa.
 #
 # Modo container (POSTGRES_CONTAINER preenchido):
-#   No deploy do Coolify a porta do Postgres não é publicada no host, então o
+#   Quando a porta do Postgres não é publicada no host, o
 #   pg_dump roda dentro do container do Postgres (docker compose exec). No host
 #   continuam a cifragem (openssl), o envio (rclone), o checksum e a retenção.
 #
@@ -30,7 +30,7 @@
 #   BACKUP_ENCRYPT_PASSPHRASE (vazio = sem cifra; use uma passphrase forte)
 #   BACKUP_KEEP_DAYS (14, retenção remota)
 #   BACKUP_KEEP_COUNT (14, retenção local: quantos dumps manter)
-#   BACKUP_DIR (/tmp/lean-monorepo-backups)
+#   BACKUP_DIR (/tmp/app-backups)
 #
 # Sanidade: o dump só é considerado válido se `pg_restore --list` conseguir
 # lê-lo. Em caso de falha, o arquivo parcial é removido e nada é enviado.
@@ -65,13 +65,13 @@ Variáveis:
   BACKUP_ENCRYPT_PASSPHRASE                      vazio = dump não cifrado
   BACKUP_KEEP_DAYS                               default: 14 (retenção remota)
   BACKUP_KEEP_COUNT                              default: 14 (retenção local)
-  BACKUP_DIR                                     default: /tmp/lean-monorepo-backups
+  BACKUP_DIR                                     default: /tmp/app-backups
   ENV_FILE                                       default: .env
 
 Modo container (POSTGRES_CONTAINER preenchido):
   O dump é gerado dentro do container do Postgres via
-  `docker compose -f BACKUP_COMPOSE_FILE exec -T <serviço> pg_dump`, porque no deploy
-  do Coolify a porta do Postgres não é publicada no host. A sanidade do dump
+  `docker compose -f BACKUP_COMPOSE_FILE exec -T <serviço> pg_dump`, útil quando
+  a porta do Postgres não é publicada no host. A sanidade do dump
   também roda dentro do container (o host pode não ter pg_restore). Cifragem,
   checksum, envio (rclone) e retenção continuam no host.
 
@@ -80,7 +80,7 @@ Exemplos:
   BACKUP_ENCRYPT_PASSPHRASE='...' ./scripts/backup.sh
   RCLONE_BUCKET= ./scripts/backup.sh
   POSTGRES_CONTAINER=postgres ./scripts/backup.sh
-  BACKUP_DIR=/var/backups/lean ./scripts/backup.sh --help
+  BACKUP_DIR=/var/backups/app ./scripts/backup.sh --help
 EOF
 }
 
@@ -118,7 +118,7 @@ fi
 # POSTGRES_CONTAINER vazio = modo host (pg_dump local, como sempre).
 # Se POSTGRES_CONTAINER estiver preenchido, mas não houver `docker` no PATH e
 # já estivermos rodando dentro de um container (/.dockerenv) com `pg_dump`
-# local, muda automaticamente para o modo local (ex.: Scheduled Task do Coolify
+# local, muda automaticamente para o modo local (ex.: cron/task agendada
 # rodando dentro do container `postgres`).
 if [[ -n "$POSTGRES_CONTAINER" ]] && ! command -v docker >/dev/null 2>&1 && [[ -f /.dockerenv ]] && command -v pg_dump >/dev/null 2>&1; then
   POSTGRES_CONTAINER=""
@@ -143,9 +143,6 @@ if [[ -z "${BACKUP_COMPOSE_FILE:-}" ]]; then
   fi
 fi
 if [[ -n "$POSTGRES_CONTAINER" ]]; then
-  if [[ -z "${COMPOSE_PROJECT_NAME:-}" && -n "${COOLIFY_RESOURCE_UUID:-}" ]]; then
-    export COMPOSE_PROJECT_NAME="$COOLIFY_RESOURCE_UUID"
-  fi
   if ! command -v docker >/dev/null 2>&1; then
     echo "[backup] ERRO: POSTGRES_CONTAINER=$POSTGRES_CONTAINER, mas docker não está no PATH" >&2
     exit 1
@@ -161,18 +158,18 @@ RCLONE_BUCKET="${RCLONE_BUCKET:-}"
 BACKUP_ENCRYPT_PASSPHRASE="${BACKUP_ENCRYPT_PASSPHRASE:-}"
 : "${BACKUP_KEEP_DAYS:=14}"
 : "${BACKUP_KEEP_COUNT:=14}"
-BACKUP_DIR="${BACKUP_DIR:-/tmp/lean-monorepo-backups}"
+BACKUP_DIR="${BACKUP_DIR:-/tmp/app-backups}"
 # Se estiver rodando dentro do container postgres (com volume em /var/lib/postgresql)
-# e BACKUP_DIR ainda estiver no default efêmero /tmp/lean-monorepo-backups, grava em
+# e BACKUP_DIR ainda estiver no default efêmero /tmp/app-backups, grava em
 # /var/lib/postgresql/backups para persistir no volume pgdata entre deploys.
-if [[ -f /.dockerenv && -d /var/lib/postgresql && "$BACKUP_DIR" == "/tmp/lean-monorepo-backups" && -z "$_shell_backup_dir" ]]; then
+if [[ -f /.dockerenv && -d /var/lib/postgresql && "$BACKUP_DIR" == "/tmp/app-backups" && -z "$_shell_backup_dir" ]]; then
   BACKUP_DIR="/var/lib/postgresql/backups"
 fi
 
 # Se RCLONE_BUCKET estiver preenchido e RCLONE_CONFIG_R2_* ainda não estiverem
 # definidas, mapeia automaticamente R2_ACCOUNT_ID / R2_ACCESS_KEY_ID /
 # R2_SECRET_ACCESS_KEY (ou R2_ENDPOINT) para variáveis nativas do rclone.
-# Isso permite configurar o Cloudflare R2 apenas com variáveis no .env do Coolify,
+# Isso permite configurar o Cloudflare R2 apenas com variáveis de ambiente,
 # sem precisar criar ~/.config/rclone/rclone.conf na VPS.
 if [[ -n "$RCLONE_BUCKET" && "${RCLONE_REMOTE_NAME}" == "r2" ]]; then
   export RCLONE_CONFIG_R2_TYPE="${RCLONE_CONFIG_R2_TYPE:-s3}"
@@ -193,8 +190,8 @@ if [[ -n "$RCLONE_BUCKET" && "${RCLONE_REMOTE_NAME}" == "r2" ]]; then
   fi
 fi
 
-# Auto-instala openssl / rclone no Alpine (ex.: container postgres:18-alpine em
-# Scheduled Task do Coolify) caso sejam necessários e não estejam presentes.
+# Auto-instala openssl / rclone no Alpine (ex.: container postgres:18-alpine)
+# caso sejam necessários e não estejam presentes.
 if [[ -n "$BACKUP_ENCRYPT_PASSPHRASE" ]] && ! command -v openssl >/dev/null 2>&1 && command -v apk >/dev/null 2>&1 && [[ "$(id -u)" -eq 0 ]]; then
   echo "[backup] instalando openssl via apk..."
   apk add --no-cache -q openssl

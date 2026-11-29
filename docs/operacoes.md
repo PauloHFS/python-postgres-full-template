@@ -1,20 +1,46 @@
-# Operações: observability, email e CI
+# Operações: Observabilidade (LGTM Stack + Rustrak), E-mail e Manutenção
 
-Traces e métricas (OTLP/Grafana), e-mail transacional por SMTP e o que o CI e o
-deploy entregam.
+A aplicação não acopla containers pesados de observabilidade ao [`docker-compose.yml`](../docker-compose.yml). Em vez disso, expõe telemetria padrão de mercado (**OpenTelemetry OTLP HTTP/Protobuf** + **Sentry SDK** + **Health Readiness**) para plugar facilmente em uma **LGTM Stack** e no **Rustrak** (ou em provedores compatíveis como Grafana Cloud / Sentry SaaS).
 
-## Observability (Modo B → homelab `brainiac`, opcional)
+Quando as variáveis opcionais de telemetria não estão definidas, a instrumentação entra em modo no-op sem impacto de latência nem erros no boot.
 
-Não há stack local de observabilidade (Grafana/Tempo/Prometheus) no `docker-compose.yml`. O app envia telemetria diretamente pela internet em **HTTPS** para a stack central no `brainiac` (Cloudflare Tunnel + Caddy + Alloy), ou permanece em no-op quando as variáveis não estão definidas.
+---
 
-### Backend (OTLP HTTP/Protobuf + Rustrak)
+## 1. Arquitetura de Observabilidade Recomendada
 
-Configure no `.env` da API e do worker:
+```
+┌──────────────────────────────────┐
+│  API (FastAPI) & Worker (Jobs)   │
+│  - OTel SDK (Traces/Metrics/Logs)├─── OTLP HTTP/Protobuf (gzip + Bearer) ───▶ Grafana Alloy ─┬─▶ Tempo (Traces)
+│  - sentry-sdk (Erros + trace_id) ┼─── HTTPS DSN ──────────────────────────────▶ Rustrak       ├─▶ Loki (Logs)
+│  - /api/v1/healthz               │◀── Probe HTTP (SELECT 1) ────────────────── Blackbox Exp. └─▶ Mimir / Prometheus (Métricas)
+└──────────────────────────────────┘                                                                   │
+                                                                                                  Grafana (Dashboards + Alertas)
+```
+
+### Papéis de cada software
+
+| Software | Papel na stack | Protocolo / Integração com o template |
+|---|---|---|
+| **Grafana Alloy** | Coletor / roteador OTLP central | Recebe OTLP HTTP (`/v1/traces`, `/v1/metrics`, `/v1/logs`) enviado pela API e Worker |
+| **Tempo** (Grafana Tempo) | Tracing distribuído | Armazena spans HTTP, queries SQLAlchemy/psycopg, enqueue de jobs e execução no worker (`traceparent`) |
+| **Loki** (Grafana Loki) | Agregação de logs estruturados | Recebe logs JSON correlacionados automaticamente com `trace_id` e `span_id` |
+| **Mimir** ou **Prometheus** | Métricas temporais | Recebe métricas OTel (latência HTTP, throughput, pool DB, counters/histograms dos jobs) via `PeriodicExportingMetricReader` |
+| **Grafana** | Visualização, correlação e alertas | Unifica Tempo + Loki + Mimir num painel único (trace → log → métrica com 1 clique) |
+| **Rustrak** | Error tracking compatível com Sentry | Captura exceções não tratadas do backend (`sentry-sdk`) e do React (`@sentry/react`), anexando `trace_id` no payload via `before_send` |
+| **Blackbox Exporter** | Monitoramento sintético / uptime | Faz polling periódico em `GET /api/v1/healthz` (`200` com `db: true` vs. `503 degraded`) |
+
+---
+
+## 2. Configuração de OTLP para LGTM Stack (Grafana Alloy)
+
+Configure nos ambientes da **API** e do **Worker**:
 
 ```dotenv
-OTEL_SERVICE_NAME=meu-projeto-api
+OTEL_SERVICE_NAME=meu-app-api               # no worker: meu-app-worker (ou deixe derivar de APP_SLUG)
+OTEL_SERVICE_NAMESPACE=meu_app              # opcional; default usa APP_SLUG
 OTEL_RESOURCE_ATTRIBUTES=deployment.environment=production
-OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.02092000.xyz
+OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.seu-dominio.com
 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <OTLP_INGEST_TOKEN>
 OTEL_EXPORTER_OTLP_COMPRESSION=gzip
 OTEL_EXPORTER_OTLP_TIMEOUT=5000
@@ -23,109 +49,82 @@ OTEL_BSP_MAX_EXPORT_BATCH_SIZE=256
 OTEL_BSP_SCHEDULE_DELAY=5000
 OTEL_TRACES_SAMPLER=parentbased_traceidratio
 OTEL_SAMPLE_RATIO=1.0
-
-# Error tracking via Rustrak (compatível com Sentry)
-SENTRY_DSN=https://<CHAVE_BACKEND>@rustrak.02092000.xyz/<PROJECT_ID>
-SENTRY_TRACES_SAMPLE_RATE=0.0
 ```
 
-- **Protocolo e resiliência**: exporta traces (`/v1/traces`), métricas (`/v1/metrics`) e logs (`/v1/logs`) via **OTLP HTTP/Protobuf** com compressão **`gzip`**, `Authorization: Bearer` e timeouts/batches curtos para não travar a aplicação se o homelab ficar offline.
-- **Amostragem**: `OTEL_TRACES_SAMPLER` aceita `always_on`, `always_off`, `traceidratio` ou `parentbased_traceidratio` (default); o ratio vem de `OTEL_SAMPLE_RATIO` (alias `OTEL_TRACES_SAMPLER_ARG`), default `1.0`.
-- **Correlação end-to-end**:
-  - Cada resposta HTTP traz `X-Trace-Id` quando há span (exposto em `CORS` via `expose_headers=["X-Trace-Id"]`).
-  - Logs (`stderr` e OTLP `/v1/logs`) carregam `trace_id=` compatível com os `derivedFields` do Loki/Grafana.
-  - Exceções capturadas pelo `sentry-sdk` recebem a tag `trace_id` via `before_send`.
-  - O worker propaga o contexto do trace via payload do Procrastinate (`defer_job` / `register_task`) e envia métricas e logs pelo mesmo exporter OTLP HTTP.
-- **Endpoints excluídos do tracing HTTP**: `/api/v1/livez` e `/api/v1/healthz` ficam fora do `FastAPIInstrumentor` para evitar ruído de healthchecks e probes.
-- **Instrumentações opcionais (`httpx` / `psycopg`)**: não são habilitadas por padrão porque o template não faz chamadas `httpx` e a API usa `asyncpg` via `SQLAlchemyInstrumentor` (instrumentar `psycopg` adicionaria ruído do polling da fila do Procrastinate). Se um projeto derivado usar `httpx`, adicione `opentelemetry-instrumentation-httpx` e chame `HTTPXClientInstrumentor().instrument()` em `setup_observability()`.
+> [!NOTE]
+> **Propagação API → Worker**: ao enfileirar um job com `defer_job`, o template injeta o `trace_context` W3C no payload. Quando o worker executa a task no Postgres, o span continua na mesma árvore de trace no **Grafana Tempo**, mantendo o vínculo fim-a-fim da requisição do usuário até a tarefa em background.
 
-Métricas OTLP emitidas pela API e pelo worker (exportadas para o Alloy/Prometheus):
-- **Rotas HTTP** (`FastAPIInstrumentor`): latência (`http.server.duration` para p95/p99 por rota) e taxa de erro por status HTTP.
-- **Execução de jobs** (`lean.jobs`): `jobs.execution.duration` (histograma em segundos) e `jobs.outcomes.total` (`status=success|retry|dead_letter|aborted`).
-- **Filas e DLQ no Postgres** (`lean.jobs.queue`, coletadas pelo worker a cada 15s): `jobs.queue.size` (`todo`/`doing` por fila), `jobs.queue.oldest_age` (idade em segundos do job `todo` mais antigo) e `jobs.dead_letters.size` (`pending`/`retried`/`discarded`).
+---
 
-### Frontend React (`@sentry/react` → Rustrak)
+## 3. Configuração do Rustrak (Error Tracking)
 
-No frontend, **nunca** inclua o `OTLP_INGEST_TOKEN` (o bundle JS é público). Apenas o DSN público do projeto frontend no Rustrak é injetado em tempo de build do Vite (`--build-arg VITE_SENTRY_DSN=...` e `VITE_APP_VERSION=...` no `Dockerfile`):
+O Rustrak implementa o protocolo de ingestão do Sentry, mantendo traces no Tempo (`traces_sample_rate=0.0` por padrão para não duplicar custo/storage):
 
-```dotenv
-VITE_SENTRY_DSN=https://<CHAVE_FRONTEND>@rustrak.02092000.xyz/<PROJECT_ID>
-VITE_APP_VERSION=1.0.0
-```
+- **Backend (API e Worker)**:
+  ```dotenv
+  SENTRY_DSN=https://<CHAVE_BACKEND>@rustrak.seu-dominio.com/<PROJECT_ID>
+  SENTRY_TRACES_SAMPLE_RATE=0.0
+  ```
+- **Frontend React (`apps/web`)**:
+  Injete `VITE_SENTRY_DSN` e `VITE_APP_VERSION` no build da imagem (`--build-arg` no Dockerfile). **Nunca** exponha `OTEL_EXPORTER_OTLP_HEADERS` ou tokens privados em variáveis `VITE_*`.
+- **CSP em produção**: o `SecurityHeadersMiddleware` adiciona automaticamente a origem de `SENTRY_DSN` em `connect-src`. Se o frontend usar um host de Rustrak diferente do backend (ou se `SENTRY_DSN` não estiver definido no backend), informe a origem em `CSP_CONNECT_SRC=https://rustrak.seu-dominio.com`.
 
-- `ErrorBoundary` envia erros de renderização para o Rustrak.
-- O cliente HTTP (`src/api/client.ts`) lê o header `X-Trace-Id` em respostas `5xx` e falhas de rede (exceto `AbortError`), enviando o erro para o Rustrak com as tags `trace_id` e `http_status`.
-- Em produção, `SecurityHeadersMiddleware` libera automaticamente a origin de `SENTRY_DSN` (e origens extras de `CSP_CONNECT_SRC`) em `connect-src` da CSP. Caso apenas `VITE_SENTRY_DSN` esteja configurado (sem `SENTRY_DSN` no backend, ou em host distinto), defina `CSP_CONNECT_SRC=https://rustrak.02092000.xyz` para o browser não ser bloqueado pela CSP.
+---
 
-### Blackbox Exporter (Monitoramento externo)
+## 4. Uptime e Healthchecks (Blackbox Exporter)
 
-Aponte o Blackbox Exporter do `brainiac` para `https://seu-dominio.com/api/v1/healthz` — o endpoint executa `SELECT 1` com timeout de 2s e devolve `503` se o Postgres cair.
-
-## Email transacional
-
-**SMTP-only.** Um caminho de código, qualquer provedor.
-
-### Dev local (Mailpit)
-
-```bash
-docker compose --profile dev up -d   # Postgres + migrate + api + worker + mailpit
-just mail                                          # abre http://localhost:8025
-```
-
-Quando o worker processar `email.send`, o email aparece na UI do Mailpit. Zero credenciais, zero custo.
-
-### Prod — qualquer provedor SMTP
-
-| Provider | Host | Porta | TLS |
+| Endpoint | Banco | Resposta esperada | Uso |
 |---|---|---|---|
-| Resend | `smtp.resend.com` | 465 | `SMTP_SSL=true` |
-| AWS SES | `email-smtp.<region>.amazonaws.com` | 587 | `SMTP_STARTTLS=true` |
-| Postmark | `smtp.postmarkapp.com` | 587 | `SMTP_STARTTLS=true` |
-| Mailgun | `smtp.mailgun.org` | 587 | `SMTP_STARTTLS=true` |
-| Brevo | `smtp-relay.brevo.com` | 587 | `SMTP_STARTTLS=true` |
+| `GET /api/v1/livez` | Não consulta | `200 {"status":"alive"}` | Container liveness (`HEALTHCHECK` / Kubernetes `livenessProbe`) |
+| `GET /api/v1/healthz` | `SELECT 1` (timeout 2 s) | `200 {"status":"ok","db":true}` ou `503 {"status":"degraded","db":false}` | Readiness de load balancer e probe do **Blackbox Exporter** |
 
-Exemplo (Resend):
+---
+
+## 5. E-mail Transacional (SMTP)
+
+O envio de e-mail usa `aiosmtplib` configurado centralmente por `Settings` (`apps/api/app/core/config.py`):
+
+- **Desenvolvimento local**: `just mail` sobe o Mailpit (`SMTP_HOST=mailpit`, `SMTP_PORT=1025`, UI web em `http://localhost:8025`).
+- **Produção (Resend, AWS SES, Postmark, Mailgun, Brevo)**:
+  - **Resend**: `SMTP_HOST=smtp.resend.com`, `SMTP_PORT=465`, `SMTP_SSL=true`, `SMTP_STARTTLS=false`, `SMTP_USERNAME=resend`
+  - **AWS SES / Postmark / Mailgun**: `SMTP_PORT=587`, `SMTP_SSL=false`, `SMTP_STARTTLS=true`
+- **Dry-run seguro (`EMAIL_LOG_ONLY=true`)**: útil em staging para não disparar e-mails reais. Os logs estruturados registram apenas um fingerprint `sha256` truncado do destinatário — **nunca** o endereço cru nem OTP/assunto sensível.
+
+---
+
+## 6. CLI Administrativa, Dead Letter Queue e Limpeza Periódica
+
+Execute dentro do ambiente da API (`uv run python -m app.cli ...` em dev ou `/opt/venv/bin/python -m app.cli ...` no container):
+
+### Usuários e seed
 ```bash
-SMTP_HOST=smtp.resend.com
-SMTP_PORT=465
-SMTP_SSL=true
-SMTP_USERNAME=resend
-SMTP_PASSWORD=${RESEND_API_KEY}
-EMAIL_FROM="App <noreply@example.com>"
+python -m app.cli create-user dev@example.com --superuser
+python -m app.cli seed
 ```
 
-Exemplo (SES):
+### Dead Letter Queue (`dead_letters`)
+Jobs que excedem `max_retries` (default `3`) são gravados uma única vez em `dead_letters`:
 ```bash
-SMTP_HOST=email-smtp.us-east-1.amazonaws.com
-SMTP_PORT=587
-SMTP_STARTTLS=true
-SMTP_USERNAME=AKIAxxxxxx
-SMTP_PASSWORD=<smtp-password>
-EMAIL_FROM="App <noreply@example.com>"
+python -m app.cli list-dead-letters 50
+python -m app.cli retry-dead-letter <id>
+python -m app.cli discard-dead-letter <id>
 ```
 
-### Staging/CI sem envio real
-
+### Limpeza periódica (`cleanup`)
+Quando a extensão `pg_cron` está instalada no PostgreSQL, as limpezas rodam automaticamente dentro do banco. Em Postgres gerenciados sem `pg_cron`, agende diariamente:
 ```bash
-EMAIL_LOG_ONLY=true   # só loga, não envia
+python -m app.cli cleanup
 ```
+O comando remove linhas expiradas de `sessions`, `auth_tokens`, `rate_limits`, `job_rate_limits` e poda `procrastinate_jobs` finalizados (`succeeded`/`failed`/`aborted`) com mais de 30 dias.
 
-## CI e entrega
+---
 
-`../.github/workflows/ci.yml`:
-- **backend**: ruff + pyright + bandit + pytest
-- **frontend**: tsc + lint (Biome) + build + `npm audit --omit=dev --audit-level=moderate`
-- **sast**: semgrep com as regras locais de `../semgrep.yml`
-- **dependency-audit**: pip-audit (via `uvx`) nas deps de produção do backend
-- **e2e**: Playwright nos cenários mockados (`page.route`), sem API/DB
-- **schema-sync**: regenera `schema.d.ts` e falha se estiver desatualizado
-- **compose**: valida que `../docker-compose.yml` continua válido
-- **docker**: build da imagem + medição do tamanho real (teto de 700 MB) + **boot do stack** (readiness `db=true`, `alembic_version`, worker vivo) + Trivy (CRITICAL/HIGH bloqueita)
+## 7. Fluxo de CI/CD
 
-`../.github/workflows/restore-test.yml` roda backup → restore → verificação num Postgres efêmero.
-
-`../.github/workflows/deploy.yml` publica a imagem no GHCR em tags `v*` (ou sob demanda via `workflow_dispatch`), gera SBOM SPDX com syft e assina imagem + SBOM com cosign keyless (OIDC). As actions do CI e do deploy são pinadas por **commit SHA**; o Dependabot abre PRs semanais para pip, npm, GitHub Actions e Docker.
-
-Local: `just ci` roda os mesmos checks (backend, frontend, semgrep, auditorias, E2E mock, schema e compose). O `validate-compose` materializa um `.env` a partir do `../.env.example` se não houver um — não é preciso passar variáveis extras na invocação. O build da imagem, a medição do tamanho, o Trivy e a prova de restauração só rodam no CI (exigem daemon).
-
-Guia extraído do README. Índice e atalhos: [README](../README.md).
+- **CI (`.github/workflows/ci.yml`)**:
+  - `backend`: `ruff`, `pyright` strict, `bandit`, `pytest` unitário
+  - `backend-integration`: suíte real contra `postgres:18-alpine` subido por **testcontainers** (`pytest -m integration`, sem service container; `CI=true` faz a falta de Docker falhar o job) + `alembic check`
+  - `frontend`: drift check do `.node-version`, `tsc --noEmit`, `biome check --error-on-warnings`, `vitest run`, `vite build`, `npm audit`
+  - `e2e`: Playwright em modo mockado
+  - `sast`, `dependency-audit`, `docker` (build, boot real de `migrate` + `api` + `worker` + `pgbouncer`, scan Trivy) e `restore-test`
+- **Deploy (`.github/workflows/deploy.yml`)**: build multi-arch/OCI no GHCR + SBOM SPDX + assinatura Cosign OIDC em tags `v*` ou `workflow_dispatch`.

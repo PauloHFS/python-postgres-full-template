@@ -55,8 +55,8 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 │   ├── architecture.md       ADRs
 │   ├── auth.md               auth, 2FA e auditoria
 │   ├── backup.md             backup e restore do banco
-│   ├── deploy.md             deploy (Coolify), produção e borda
-│   ├── operacoes.md          observability, email e CI
+│   ├── deploy.md             deploy agnóstico, produção e borda
+│   ├── operacoes.md          observability (LGTM + Rustrak), email e CI
 │   ├── postgres.md           tabelas, extensões e filas
 │   └── tuning.md             dimensionamento e knobs por RAM
 ├── Dockerfile                multi-stage (Node build + Python runtime)
@@ -79,7 +79,7 @@ just init          # build + up + wait
 
 `env_file: .env` é obrigatório em `migrate`, `api` e `worker`. Em clone fresco, `just validate-compose` (e o job `compose` do CI) materializam um `.env` temporário a partir do `.env.example`; para subir a stack, faça o `cp` acima e preencha os segredos.
 
-O `docker-compose.yml` é o **artefato de deploy** e não publica porta no host. As portas `127.0.0.1:8000` (app) e `127.0.0.1:5432` (Postgres) do stack local vêm do `docker-compose.override.yml`, que o `docker compose` auto-mescla (sem `-f`). O Coolify e o CI rodam com `-f docker-compose.yml` e **ignoram** o override.
+O `docker-compose.yml` é o **artefato de deploy** e não publica porta no host. As portas `127.0.0.1:8000` (app) e `127.0.0.1:5432` (Postgres) do stack local vêm do `docker-compose.override.yml`, que o `docker compose` auto-mescla (sem `-f`). O CI e deploys em produção com `-f docker-compose.yml` **ignoram** o override.
 
 Endpoints:
 
@@ -141,11 +141,11 @@ Este README é o índice e o caminho feliz. Os guias de fundo vivem em `docs/`:
 
 | Guia | O que tem |
 | --- | --- |
-| [docs/deploy.md](docs/deploy.md) | Deploy no Coolify (resource, env vars, domínio, borda, pós-deploy), o checklist de produção, Postgres gerenciado, o backup nativo de volume no R2 e o TLS com Cloudflare |
-| [docs/backup.md](docs/backup.md) | Dump lógico (`scripts/backup.sh`), cifragem, retenção, o **modo container** (deploy sem porta publicada) e a restauração com prova (`just test-restore`) |
-| [docs/postgres.md](docs/postgres.md) | Como cada necessidade vira uma tabela, extensões opt-in, upgrade do Postgres e as filas no Postgres (Procrastinate) |
-| [docs/auth.md](docs/auth.md) | Sessão, rate limit, 2FA (TOTP + passkey) e a receita opt-in de auditoria |
-| [docs/operacoes.md](docs/operacoes.md) | Observability (OTLP/Grafana), email transacional e o CI/entrega |
+| [docs/deploy.md](docs/deploy.md) | Deploy agnóstico de plataforma (PaaS como Guará Cloud, VPS/Compose com Caddy/Nginx/Traefik, Kubernetes), env vars de produção, Postgres gerenciado e TLS na borda |
+| [docs/backup.md](docs/backup.md) | Dump lógico (`scripts/backup.sh`), cifragem, retenção, **modo container** e prova de restauração (`just test-restore`) |
+| [docs/postgres.md](docs/postgres.md) | Como cada necessidade vira uma tabela, extensões opt-in, upgrade do Postgres e filas no Postgres (Procrastinate) |
+| [docs/auth.md](docs/auth.md) | Sessão `__Host-`, gestão de sessões, verificação de e-mail, step-up reauth, 2FA (TOTP + passkey), ABAC multi-tenant e auditoria opt-in |
+| [docs/operacoes.md](docs/operacoes.md) | Observability (**LGTM Stack** — Alloy, Loki, Grafana, Tempo, Mimir/Prometheus — + **Rustrak** + Blackbox Exporter), SMTP, CLI/DLQ e CI |
 | [docs/architecture.md](docs/architecture.md) | As ADRs: Postgres-only, Procrastinate, bcrypt, OpenAPI, SPA mesma origem, Core vs ORM, hardening de produção, supply chain… |
 | [docs/tuning.md](docs/tuning.md) | Dimensionamento por faixa de VPS (quando a VPS padrão de 4 vCPU/8 GB começa a apertar, o primeiro gargalo é conexão/pool do banco, não a API), knobs do Postgres por RAM, pgbouncer, uvicorn/bcrypt e a tabela de medição |
 
@@ -179,122 +179,69 @@ No front, os tipos vêm de `components["schemas"][...]` (reexportados em `src/ap
 
 ---
 
-## Checklist de Uso do Template: Do Zero ao Deploy no Coolify
+## Checklist de Uso do Template: Do Zero à Produção
 
-Siga este passo a passo cronológico para subir um novo projeto a partir deste template:
+Siga este passo a passo cronológico para subir um novo projeto em qualquer provedor (Guará Cloud, Fly.io, Render, Kubernetes ou VPS com Docker):
 
 ### Fase 1: Setup do Repositório Local
 - [ ] **1. Clonar ou criar o repo a partir do template** na sua máquina.
-- [ ] **2. Renomear o projeto** seguindo a seção [Como Renomear o Projeto](#como-renomear-o-projeto-novo-app-a-partir-deste-template):
-  - `apps/api/app/core/config.py` (`app_name = "seu-app"`)
-  - `apps/api/pyproject.toml` (`name = "seu-app-api"`) + `cd apps/api && uv lock`
-  - `apps/web/package.json` (`"name": "seu-app-web"`) + `cd apps/web && npm install --package-lock-only`
-  - `docker-compose.yml` (`name: seu-app`)
-  - `.env` e `.env.example` (`BACKUP_DIR=/tmp/seu-app-backups`)
+- [ ] **2. Configurar a identidade do produto** seguindo [Como Renomear o Projeto](#como-renomear-o-projeto-novo-app-a-partir-deste-template) (centralizado em `Settings`).
+- [ ] **2b. Apagar o bloco `TEMPLATE-ONLY` do `AGENTS.md`** (seção "6. Modo template"): ele só vale para quem mantém o template e, se ficar, faz o agente tratar a baseline de migration como editável.
 - [ ] **3. Validar localmente**:
   - `cp .env.example .env` e preencher segredos.
   - `just up` (sobe containers locais com Postgres para dev).
-  - `just ci` (valida toda a suíte de testes e contratos).
-  - Faça o primeiro commit e push na branch `main` do seu novo repositório GitHub.
+  - `just ci` e `just test-integration` (validam unidade, integração real no Postgres 18, SAST e contratos).
 
 ---
 
-### Fase 2: Provisionar a Infraestrutura no Coolify (Sem Compose em Produção)
+### Fase 2: Provisionar a Infraestrutura em Produção
 
-#### Passo 1: O Banco de Dados (PostgreSQL)
-- [ ] No Coolify, vá em **+ New Resource** → **Databases** → **PostgreSQL**.
-- [ ] Nomeie o recurso (ex: `app-postgres`).
-- [ ] Guarde as credenciais geradas:
-  - Host na rede Docker: `app-postgres`
-  - Porta: `5432`
-  - Usuário (`POSTGRES_USER`), Senha (`POSTGRES_PASSWORD`), Banco (`POSTGRES_DB`).
-- [ ] Configure os **Backups agendados** na aba *Backups* apontando para seu Cloudflare R2 ou AWS S3.
-- [ ] Clique em **Deploy** do banco.
+#### Passo 1: Banco de Dados (PostgreSQL 18)
+- [ ] Provisione o Postgres 18 no provedor de sua escolha (ou via serviço gerenciado) com extensão `citext`.
+- [ ] Configure backups automáticos do banco gerenciado ou agende `scripts/backup.sh` para S3/Cloudflare R2 (ver [docs/backup.md](docs/backup.md)).
 
-#### Passo 2: A Aplicação Principal (API + Frontend SPA)
-- [ ] No Coolify, vá em **+ New Resource** → **Application** → **GitHub App / Public/Private Repository**.
-- [ ] Selecione o repositório do seu projeto.
-- [ ] **Build Pack**: Selecione **Dockerfile** (Dockerfile Location: `/Dockerfile`).
-- [ ] Em **Configuration / General**:
-  - **Domains**: Defina seu domínio HTTPS com porta (ex: `https://app.seu-dominio.com:8000`).
-  - **Exposed Port**: `8000`.
-  - **Health Check Path**: `/api/v1/livez`.
-- [ ] Em **Environment Variables**, adicione:
-  ```dotenv
-  APP_ENV=prod
-  SECRET_KEY=<gere-uma-string-segura-32+-chars>
-  COOKIE_SECURE=true
-  WEB_ORIGIN=https://app.seu-dominio.com
-  FORWARDED_ALLOW_IPS=172.16.0.0/12
-
-  # Conexão com o Postgres criado no Passo 1:
-  POSTGRES_HOST=app-postgres
-  POSTGRES_PORT=5432
-  POSTGRES_DB=app
-  POSTGRES_USER=app
-  POSTGRES_PASSWORD=<senha-do-banco>
-
-  SPA_DIST_PATH=/app/apps/web/dist
-  ```
-- [ ] Clique em **Deploy**. A API e o Front SPA subirão no domínio configurado.
-
-#### Passo 3: Executar a Migration Inicial (Manual)
-- [ ] Com a aplicação no ar, acesse o container da aplicação no Coolify.
-- [ ] Vá na aba **Terminal / Exec** (ou Command Task) e execute:
+#### Passo 2: Migration (Pre-Deploy / Job One-Shot)
+- [ ] Execute `/app/scripts/entrypoint.sh migrate` contra a conexão **direta** (`DATABASE_URL` com `DB_SSLMODE=require` se o banco exigir TLS).
+- [ ] *(Opcional)* Crie o primeiro usuário administrativo via CLI:
   ```bash
-  alembic upgrade head
-  ```
-  *(Isso aplica o schema inicial e cria as tabelas de sessão, cache, usuários e jobs no Postgres).*
-- [ ] *(Opcional)* Crie o primeiro superusuário pelo terminal:
-  ```bash
-  python -m app.cli create-user seu-email@dominio.com sua-senha "Seu Nome" --superuser
+  python -m app.cli create-user seu-email@dominio.com --superuser
   ```
 
-#### Passo 4: O Worker de Filas (Procrastinate)
-- [ ] No Coolify, clique no menu do recurso da aplicação e selecione **Clone Application** (ou crie um novo apontando para o mesmo repo).
-- [ ] Nome: `app-worker`.
-- [ ] Em **General**:
-  - **Domains**: Deixe **vazio** (worker não recebe tráfego HTTP).
-  - **Health Check**: Desative.
-  - **Custom Docker Command** (Start Command):
-    ```bash
-    bash -lc "/app/scripts/entrypoint.sh worker"
-    ```
-- [ ] As variáveis de ambiente já foram clonadas da aplicação.
-- [ ] Clique em **Deploy**. O worker começará a consumir as filas assíncronas.
+#### Passo 3: Aplicação Principal (API + Frontend SPA) e Worker
+- [ ] Suba o serviço **Web/API** usando o `Dockerfile` (ou imagem publicada no GHCR):
+  - Comando: `/app/scripts/entrypoint.sh api` · Porta interna: `8000` · Readiness: `/api/v1/healthz`
+  - Variáveis obrigatórias em prod: `APP_ENV=prod`, `SECRET_KEY` (32+ chars), `WEB_ORIGIN=https://...`, `COOKIE_SECURE=true`, `FORWARDED_ALLOW_IPS`, `SPA_DIST_PATH=/app/apps/web/dist`.
+- [ ] Suba o serviço **Worker** usando a mesma imagem:
+  - Comando: `/app/scripts/entrypoint.sh worker` · Sem porta HTTP nem HTTP healthcheck · Conexão **direta** ao Postgres.
+- [ ] Detalhes completos de borda e TLS em [docs/deploy.md](docs/deploy.md).
 
 ---
 
-### Fase 3: Conectar Observabilidade (Modo B) e Satélites
-- [ ] **Observabilidade Modo B (`brainiac`)**:
-  - Na aplicação `app` (e `app-worker`), defina `OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.02092000.xyz`, `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <OTLP_INGEST_TOKEN>` e `SENTRY_DSN` (Rustrak backend).
-  - No build da imagem (`Dockerfile`), passe `VITE_SENTRY_DSN` (Rustrak frontend) como `--build-arg`. Ver [operacoes.md](docs/operacoes.md).
-- [ ] **Listmonk / GrowthBook / Mautic**:
-  - Suba cada ferramenta como um recurso separado no Coolify.
-  - Se for usar o mesmo PostgreSQL, entre no terminal do banco (`app-postgres`) e crie bases isoladas:
-    ```sql
-    CREATE DATABASE listmonk;
-    CREATE DATABASE growthbook;
-    ```
-  - Aponte a string de conexão de cada satélite para `app-postgres:5432`.
+### Fase 3: Conectar Observabilidade (LGTM Stack + Rustrak)
+- [ ] **LGTM Stack (Alloy → Tempo / Loki / Mimir ou Prometheus → Grafana)**:
+  - Defina `OTEL_EXPORTER_OTLP_ENDPOINT` e `OTEL_EXPORTER_OTLP_HEADERS` na API e no Worker.
+  - Aponte o **Blackbox Exporter** para `https://app.seu-dominio.com/api/v1/healthz`.
+- [ ] **Rustrak (Error Tracking compatível com Sentry)**:
+  - Defina `SENTRY_DSN` na API/Worker e passe `--build-arg VITE_SENTRY_DSN=...` no build da imagem Docker. Ver [docs/operacoes.md](docs/operacoes.md).
 
 ---
 
 ## Como Renomear o Projeto (Novo App a partir deste Template)
 
-Quando você for usar este template para criar um novo produto/projeto (ex: `meu-saas`), basta atualizar os seguintes pontos:
+A identidade em runtime é centralizada em **`Settings`** (`apps/api/app/core/config.py`) e pode ser ajustada por variáveis de ambiente (sem espalhar strings pelo código):
 
-1. **Configuração da API (`apps/api/app/core/config.py`)**:
-   - Altere `app_name: str = "meu-saas"`. Isso define o título no OpenAPI e nos spans de tracing (OTel).
-2. **Dependências Python (`apps/api/pyproject.toml`)**:
-   - Altere `name = "meu-saas-api"` e rode `cd apps/api && uv lock`.
-3. **Frontend (`apps/web/package.json`)**:
-   - Altere `"name": "meu-saas-web"` e rode `cd apps/web && npm install --package-lock-only`.
-4. **Compose Local (`docker-compose.yml`)**:
-   - Altere a primeira linha: `name: meu-saas` (evita conflitos de rede/volume com outros projetos no Docker local).
-5. **Variáveis de Ambiente (`.env.example` e `.env`)**:
-   - Altere `BACKUP_DIR=/tmp/meu-saas-backups`.
-6. **Sincronizar Tipos do Front**:
+1. **Identidade em runtime (`.env` / env vars de produção ou defaults em `apps/api/app/core/config.py`)**:
+   - `APP_NAME="Meu SaaS"` (usado em OpenAPI, tracing, `/api/v1/config` e download de recovery codes)
+   - `APP_SLUG=meu_saas` (usado para derivar `SESSION_COOKIE_NAME` como `meu_saas_session` e namespace OTel)
+   - `TOTP_ISSUER="Meu SaaS"` (opcional; default usa `APP_NAME`)
+   - `EMAIL_FROM="Meu SaaS <noreply@meu-saas.com>"`
+2. **Metadados do pacote / HTML**:
+   - `apps/api/pyproject.toml` (`name = "meu-saas-api"`) + `cd apps/api && uv lock`
+   - `apps/web/package.json` (`"name": "meu-saas-web"`) + `cd apps/web && npm install --package-lock-only`
+   - `apps/web/index.html` (`<title>Meu SaaS</title>`)
+   - `docker-compose.yml` (`name: meu-saas`)
+   - `.env` e `.env.example` (`BACKUP_DIR=/tmp/meu-saas-backups`)
+3. **Sincronizar Tipos do Front**:
    - Execute `just web-types && just check-schema`.
 
 ---
@@ -315,8 +262,8 @@ Quando você for usar este template para criar um novo produto/projeto (ex: `meu
 - **Toolchain do front**: Node 24 com **fonte única** em `.node-version` (o mise, o Docker via build-arg e o CI via `node-version-file`) leem dele; `engines` + `engine-strict` no `package.json` derrubam a install com Node antigo. Tailwind 4 é **CSS-first**: o tema vive em `@theme` no `src/index.css` e as classes do design system em `@utility` — não existe `tailwind.config.js` nem `postcss.config.js`.
 - **Segredos**: NUNCA comitar `.env`. Em prod, monte via secret manager do orquestrador.
 - **Logs**: `structlog` JSON em prod, console em dev (stderr pra não poluir stdout).
-- **Tests**: `just test` roda a suite de 210 testes. Tudo que não precisa de DB.
-- **E2E**: `just e2e-mock` roda só os cenários mockados (`page.route`, sem API/DB — é o que o CI roda); `just e2e` roda a suíte inteira pulando o que precisa de backend; `just e2e-full` sobe o stack e roda contra a SPA servida pela API em `:8000` (semeia um superuser determinístico, porque `POST /users/enqueue-email` é superuser-only).
+- **Tests**: `just test` roda a suíte unitária sem banco; `just test-integration` sobe o PostgreSQL 18 e roda a suíte real (`@pytest.mark.integration`); `just web-test` roda os testes Vitest + RTL no frontend.
+- **E2E**: `just e2e-mock` roda só os cenários mockados (`page.route`, sem API/DB — é o que o CI roda); `just e2e` roda a suíte inteira pulando o que precisa de backend; `just e2e-full` sobe o stack e roda contra a SPA servida pela API em `:8000` (semeia um admin determinístico porque `email:create` exige `Role.ADMIN`).
 
 ---
 
@@ -328,11 +275,8 @@ Quando você for usar este template para criar um novo produto/projeto (ex: `meu
 
 ## Roadmap honesto
 
-Tudo o que era **infraestrutura de template** está feito. O que sobra é decisão de produto:
+Tudo o que era **infraestrutura de template** está implementado (multi-tenancy base com organizações/membros, verificação de e-mail, step-up auth, gestão de sessões ativas, suíte real em Postgres 18 e TanStack Query + Vitest no front). O que fica por conta de cada produto:
 
-- 2FA enforcement policy (sempre? opt-in? por org?)
-- OAuth/SSO (Google, GitHub, etc.)
-- Frontend com React Hook Form unit tests (vitest + RTL)
-- OIDC
-- Multi-region (ADR-010 lista onde mexer)
-- Migration de autenticação para JWT (se necessário para SPAs separados)
+- Política de exigência de 2FA (opt-in vs. obrigatória por organização) e `REQUIRE_EMAIL_VERIFICATION=true`
+- OAuth/SSO / OIDC (Google, GitHub, Microsoft)
+- Multi-region (AD-010) e troca de sessão em cookie por JWT apenas se surgir cliente separado de API

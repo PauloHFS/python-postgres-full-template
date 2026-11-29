@@ -18,7 +18,7 @@
 #   POSTGRES_RESTORE_DB (banco de destino alternativo ao --db)
 #
 # Modo container (POSTGRES_CONTAINER preenchido):
-#   No deploy do Coolify a porta do Postgres não é publicada no host, então o
+#   Quando a porta do Postgres não é publicada no host, o
 #   dump (lido do host) é streamed para o pg_restore do container via stdin
 #   (docker compose exec). O destino continua sendo explícito (--db).
 # =============================================================================
@@ -45,16 +45,16 @@ Variáveis:
 Modo container (POSTGRES_CONTAINER preenchido):
   O dump é lido do host e streamed para o pg_restore do container via stdin
   (`docker compose -f BACKUP_COMPOSE_FILE exec -T <serviço> pg_restore`). Use quando a
-  porta do Postgres não é publicada no host (deploy do Coolify): nesse modo
+  porta do Postgres não é publicada no host: nesse modo
   POSTGRES_HOST/POSTGRES_PORT não são necessários e o host não precisa ter
   pg_restore.
 
 Exemplos:
   # inspecionar o dump sem restaurar
-  ./scripts/restore.sh /tmp/lean-monorepo-backups/app_20240101T033000Z.dump --dry-run
+  ./scripts/restore.sh /tmp/app-backups/app_20240101T033000Z.dump --dry-run
 
   # restaurar num banco de teste, sem prompt
-  ./scripts/restore.sh /tmp/lean-monorepo-backups/app_20240101T033000Z.dump \
+  ./scripts/restore.sh /tmp/app-backups/app_20240101T033000Z.dump \
     --db app_restore_test --yes
 
   # restaurar pedindo confirmação interativa
@@ -166,9 +166,6 @@ if [[ -z "${BACKUP_COMPOSE_FILE:-}" ]]; then
   fi
 fi
 if [[ -n "$POSTGRES_CONTAINER" ]]; then
-  if [[ -z "${COMPOSE_PROJECT_NAME:-}" && -n "${COOLIFY_RESOURCE_UUID:-}" ]]; then
-    export COMPOSE_PROJECT_NAME="$COOLIFY_RESOURCE_UUID"
-  fi
   if ! command -v docker >/dev/null 2>&1; then
     echo "[restore] ERRO: POSTGRES_CONTAINER=$POSTGRES_CONTAINER, mas docker não está no PATH" >&2
     exit 1

@@ -25,13 +25,15 @@ Recovery codes são aceitos no lugar do TOTP (caso o usuário perca o app).
 ## Auth
 
 - Senha: **bcrypt** (custo 12, via lib `bcrypt` direto). Register e login rejeitam senhas acima de 72 **bytes UTF-8** na fronteira (Pydantic) e no hash — nada é truncado em silêncio.
-- Sessão: **token opaco** em cookie `HttpOnly`, `SameSite=Lax`, `Secure` em prod.
-- O cookie armazena o token cru; o banco guarda `sha256(token)` em `sessions.token_hash` (índice unique).
-- Logout = `DELETE FROM sessions WHERE token_hash = …` → revogação instantânea.
-- Endpoints em `/api/v1/auth/{register,login,logout,me}` e gestão de senha em `/api/v1/auth/password/{change,forgot,reset}` (com envio de link de recuperação via fila `email.send` e revogação de sessões ao redefinir/alterar senha).
-- `/auth/login` responde no mesmo tempo para e-mail inexistente e senha errada (verificação contra um hash dummy de custo equivalente) e emite log de auditoria com um fingerprint do e-mail — nunca o endereço cru.
-- **Autorização (ABAC):** toda regra de permissão vive em `apps/api/app/core/authz.py` (`Action` + `POLICIES` + `can/authorize/require/scope_for`). Endpoints nunca fazem `if user.is_superuser`; novas ações = novo `Action` + política + teste em `tests/test_authz.py`. Deny-by-default.
-- `GET /users` e `POST /users/enqueue-email` são **superuser-only** (403 para os demais). `DELETE /users/{id}` permite o próprio usuário (em `/security`) ou um superuser (no `/dashboard`).
+- Sessão: **token opaco** em cookie `HttpOnly`, `SameSite=Lax`, `Secure` e prefixo `__Host-` em prod (`USE_HOST_COOKIE_PREFIX=true`), além de proteção CSRF por verificação de `Origin` / `Sec-Fetch-Site` / `Referer` (`CsrfOriginMiddleware`).
+- O cookie armazena o token cru; o banco guarda `sha256(token)` em `sessions.token_hash` (índice unique) junto de `reauth_at` (step-up auth) e `active_org_id` (contexto multi-tenant).
+- Logout = `DELETE FROM sessions WHERE token_hash = …` → revogação instantânea. Gestão completa em `/api/v1/auth/sessions` (listar, revogar sessão específica, encerrar outras sessões).
+- Verificação de e-mail: `users.email_verified_at` + token durável na tabela `auth_tokens` + `/auth/email/verify` e `/auth/email/resend-verification` (exigência no login configurável via `REQUIRE_EMAIL_VERIFICATION`).
+- Step-up authentication: operações sensíveis (desativar TOTP, regenerar recovery codes, reconfigurar TOTP ativo, remover passkey) exigem `POST /api/v1/auth/reauth` recente ou `current_password` no payload.
+- Endpoints em `/api/v1/auth/{register,login,logout,me,reauth}` e gestão de senha em `/api/v1/auth/password/{change,forgot,reset}` (com envio de link de recuperação via fila `email.send` e revogação de sessões ao redefinir/alterar senha).
+- `/auth/login` responde no mesmo tempo para e-mail inexistente e senha errada (verificação contra um hash dummy via `asyncio.to_thread` para não travar o event loop) e emite log de auditoria com um fingerprint do e-mail — nunca o endereço cru.
+- **Autorização (ABAC):** toda regra de permissão vive em `apps/api/app/permissions/rules.py` (`Rule`, `Action`, `Resource`, `Actor` com `org_id`/`org_role`, `require`/`scope_for`). Endpoints nunca fazem checagens ad-hoc de `is_superuser`. Deny-by-default.
+- Políticas atuais: `user:list` e `email:create` exigem papel administrativo (`Role.ADMIN`); `user:delete` permite o próprio usuário ou admin; recursos multi-tenant (`organization`, `membership`) validam `org_id` e `org_role` (`owner`/`admin`/`member`) da organização ativa.
 
 ---
 

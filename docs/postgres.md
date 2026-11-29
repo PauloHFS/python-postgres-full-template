@@ -48,7 +48,7 @@ No compose, troque `image: postgres:18-alpine` por `build: { context: ., dockerf
 O major novo muda o `PGDATA` (no PG18 é `/var/lib/postgresql/18/docker`), então **um volume de PG16/17 não sobe no PG18**. O sintoma é o container do Postgres em **loop de restart** com `mkdir: can't create directory '/var/lib/postgresql/18/': Permission denied` — o volume antigo pertence ao uid 999 (Debian) e o Alpine do PG18 roda como uid 70. O caminho é:
 
 1. **Dump no major antigo** — `just backup-now` (ou `../scripts/backup.sh` no host; o `pg_dump` precisa ser do major do servidor).
-2. **Volume novo** — no Coolify, o volume é do resource: esvazie/recrie antes do novo deploy (`docker run --rm -v <volume>:/v alpine sh -c 'rm -rf /v/* /v/.[!.]*'` deixa o cluster se inicializar no path novo). Em dado descartável, pular o restore é suficiente.
+2. **Volume novo** — o volume de dados do Postgres precisa ser esvaziado/recriado antes do novo deploy (`docker run --rm -v <volume>:/v alpine sh -c 'rm -rf /v/* /v/.[!.]*'` deixa o cluster se inicializar no path novo). Em dado descartável, pular o restore é suficiente.
 3. **Restore** com o client do **major novo** (o `pg_restore` exige client ≥ servidor): `../scripts/restore.sh <dump> --db app --yes`.
 4. **Deploy de novo** — o container `migrate` aplica a baseline no banco novo.
 

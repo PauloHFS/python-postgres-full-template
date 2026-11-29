@@ -1,31 +1,26 @@
 # Backup e Restore do Banco de Dados
 
-Guia de backup e restore do Postgres: o backup nativo do Coolify (para produção) e os scripts do repositório (`backup.sh` / `restore.sh` / `test-restore.sh`).
+Guia de backup e restore do Postgres em produção e ambientes locais usando backups nativos do banco gerenciado ou os scripts do repositório (`scripts/backup.sh`, `scripts/restore.sh`, `scripts/test-restore.sh`).
 
 ---
 
-## 1. Em Produção (Coolify): Backup Nativo no Recurso PostgreSQL
+## 1. Em Produção: Banco Gerenciado vs. Scripts do Repositório
 
-Como agora usamos a **arquitetura modular** (PostgreSQL como um **Resource Database nativo** no Coolify, desacoplado da aplicação):
+- **Postgres gerenciado** (RDS, Neon, Supabase, Cloud SQL ou Postgres gerenciado pela sua plataforma de cloud): ative backups automáticos/PITR do próprio provedor e mantenha `scripts/backup.sh` opcionalmente para dumps lógicos portáveis off-site (S3 / Cloudflare R2).
+- **Postgres self-hosted em VPS / Compose**: agende `scripts/backup.sh` via `cron` ou `systemd timer` no host enviando para Cloudflare R2 / S3 com criptografia (`BACKUP_ENCRYPT_PASSPHRASE`).
 
-> **O backup de produção pertence ao recurso do Banco de Dados no Coolify!**
-
-### Como Configurar no Coolify:
-1. Abra o recurso do seu banco de dados no Coolify (ex: `app-postgres`).
-2. Acesse a aba **Backups**.
-3. Configure o agendamento e armazenamento:
-   - **Frequency**: `30 3 * * *` (todos os dias às 03:30 UTC).
-   - **Retention**: Ex: `14 days` ou `30 days`.
-   - **Storage Engine**: Selecione **S3 Storage** (Cloudflare R2, AWS S3, MinIO, etc.).
-   - Preencha:
-     - `Bucket Name`: seu bucket (ex: `meu-app-backups`)
-     - `Endpoint`: URL do S3/R2 (ex: `https://<account_id>.r2.cloudflarestorage.com`)
-     - `Access Key` e `Secret Key`
-4. Clique em **Save** e depois em **Backup Now** para testar.
-5. **Vantagens**:
-   - Roda via `pg_dump` diretamente no container do banco.
-   - Zero dependência da aplicação estar viva.
-   - Histórico com status de sucesso/falha e notificações (Discord/Telegram/Email) gerenciadas pelo próprio Coolify.
+### Exemplo de agendamento (host/VPS para S3/R2):
+1. Configure no `.env` do servidor:
+   - `RCLONE_BUCKET=meu-app-backups`
+   - `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (ou credenciais S3 via `rclone`)
+   - `BACKUP_ENCRYPT_PASSPHRASE=<passphrase-forte>`
+   - `BACKUP_KEEP_DAYS=14`
+   - Se o Postgres roda sem porta publicada no host, defina `POSTGRES_CONTAINER=postgres`.
+2. Agende no `cron` diário às 03:30 UTC:
+   ```cron
+   30 3 * * * /opt/app/scripts/backup.sh >> /var/log/app-backup.log 2>&1
+   ```
+3. Teste manualmente com `./scripts/backup.sh` e valide a restauração periódica com `just test-restore`.
 
 ---
 
@@ -33,7 +28,7 @@ Como agora usamos a **arquitetura modular** (PostgreSQL como um **Resource Datab
 
 Os scripts em `scripts/` servem para:
 - **Testes locais e CI**: Provar a integridade dos dados (`just test-restore`).
-- **Automação via CLI / Cron do Host**: Se você quiser rodar dumps manuais fora da interface do Coolify.
+- **Automação de produção em VPS / CLI**: Dumps lógicos criptografados e validados com envio para S3/R2 ou retenção local.
 
 ### Como funciona o `backup.sh`:
 1. `pg_dump -Fc -Z 9` → Gera dump compactado em formato custom com permissão `0600` + checksum sidecar `.sha256`.

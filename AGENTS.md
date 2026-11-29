@@ -1,19 +1,20 @@
-# AGENTS.md — Governança de IA para o Lean Monorepo
+# AGENTS.md — Governança de IA para o Template Python + Postgres
 
 ## 1. Escopo e fontes de verdade
 
 Este arquivo se aplica à raiz do repositório e a todos os diretórios abaixo dela.
 
 - `README.md`: setup, comandos e visão geral (índice dos guias).
-- `docs/`: guias de fundo — `deploy.md` (Coolify/produção/borda), `backup.md`, `postgres.md`, `auth.md`, `operacoes.md`, `tuning.md`.
+- `docs/`: guias de fundo — `deploy.md` (produção agnóstica/borda), `backup.md`, `postgres.md`, `auth.md`, `operacoes.md` (**LGTM Stack** + **Rustrak**), `tuning.md`.
 - `docs/architecture.md`: decisões arquiteturais vigentes (ADRs).
+- Seção **"Modo template"** (final deste arquivo): vale só enquanto este repositório for o próprio template. Se o projeto já foi clonado para um produto real, ela deve ter sido apagada; se ainda existir, ignore-a e avise o usuário.
 - Manifests e configurações: versões e comandos efetivamente instalados.
 - Em caso de conflito, a ADR vigente e o código executável prevalecem. Atualize a documentação correspondente junto com a mudança; não contorne a arquitetura existente.
 
 ## 2. Arquitetura
 
 - **Backend (`/apps/api`)**: Python **3.13** gerenciado por `uv`, FastAPI, Pydantic v2, SQLAlchemy 2.0 assíncrono/Core, Alembic, Procrastinate, pgbouncer (pooler opcional da API) e PostgreSQL.
-- **Frontend (`/apps/web`)**: TypeScript strict, React 19, Vite 8 (Rolldown/Oxc), Tailwind CSS 4, Biome e tipos gerados do OpenAPI. Node 24 é o piso do front (o Node 20 está EOL e o Vite 8 exige `^20.19 || >=22.12`); a versão mora em `.node-version`.
+- **Frontend (`/apps/web`)**: TypeScript strict, React 19, Vite 8 (Rolldown/Oxc), Tailwind CSS 4, Biome, `@tanstack/react-query`, Vitest + Testing Library e tipos gerados do OpenAPI. Node 24 é o piso do front (o Node 20 está EOL e o Vite 8 exige `^20.19 || >=22.12`); a versão mora em `.node-version`.
 - **Princípio arquitetural**: PostgreSQL é a única fonte de estado do backend. Cache, filas, sessões e rate limiting pertencem ao PostgreSQL; não introduza Redis, Celery ou outro serviço sem uma nova ADR.
 - **Princípio de interface**: toda rota nova possui contrato Pydantic de entrada e saída; o frontend consome os tipos gerados pelo OpenAPI.
 
@@ -79,7 +80,7 @@ Este arquivo se aplica à raiz do repositório e a todos os diretórios abaixo d
 - Em runtime, use SQLAlchemy Core com `text()` e bind parameters, conforme a AD-012. Não use `session.query(Model)` nem queries ORM nas rotas.
 - Nunca concatene entrada do usuário em SQL. Isso evita SQL Injection mesmo nos pontos de acesso SQL explícito.
 - Modelos ORM (`Mapped[]`) servem ao schema e ao Alembic; queries de runtime servem ao Core.
-- Gere migrations com `just api-revision`, revise o resultado e não edite uma migration já aplicada.
+- Gere migrations com `just api-revision`, revise o resultado e não edite uma migration já aplicada. A baseline `0001_initial_schema` vem do template: no seu projeto, **depois do primeiro deploy, trate-a como aplicada** e evolua o schema só com migrations novas (exceção só no "Modo template").
 - **Protocolo de Migrations 80/20 (Retrocompatibilidade N e N+1)**:
   - **Sempre aditiva**: Novas colunas devem ter `nullable=True` ou `server_default` (no PG11+ isso é O(1) nos metadados, sem lock de tabela).
   - **Proibido rename direto**: Nunca renomeie colunas existentes em um único passo — a versão antiga da API que ainda está em execução quebrará com 500.
@@ -140,13 +141,14 @@ Este arquivo se aplica à raiz do repositório e a todos os diretórios abaixo d
 - Nunca versione `.env`, credenciais, tokens ou chaves. Use `.env.example` apenas para nomes de variáveis sem segredos.
 - Configuração impossível é erro de config, e erro de config falha **alto e no boot**: o `Settings` valida o que a aplicação não consegue cumprir (ex.: `password_min_length` tem que estar em 1..72, senão o schema de senha é impossível). Nunca capar o valor em silêncio.
 - **Fail-fast de produção**: `Settings._validate_prod` (`model_validator(mode="after")`) recusa o boot com `APP_ENV=prod` se `SECRET_KEY` for o default ou tiver <32 chars, se `COOKIE_SECURE=false` ou se `WEB_ORIGIN` não começar com `https://`. Não relaxe esse validador para "fazer subir".
-- **TLS é requisito de deployment; a app NUNCA termina TLS**: o repo serve HTTP puro e não embute proxy (nem Caddy nem `cloudflared`). O proxy é externo — Traefik/Caddy do Coolify ou Cloudflare Tunnel. Sem TLS o cookie `Secure` não volta ao navegador e HSTS não protege nada. O caminho de deploy no Coolify está em `docs/deploy.md` ("Implantar no Coolify") e o contrato de borda é a AD-036.
-- `FORWARDED_ALLOW_IPS` (consumido pelo `uvicorn --proxy-headers`) deve listar **só** os IPs/redes do proxy real. **Nunca `*`**: qualquer cliente forjaria `X-Forwarded-For` e ganharia um bucket novo de rate limit e poluiria os logs. Os três valores válidos: proxy em loopback `127.0.0.1`; Coolify `172.16.0.0/12` (o Traefik tem IP dinâmico na rede do recurso — nunca o IP exato, e não existe env var oficial do Coolify com esse IP); Cloudflare Tunnel `127.0.0.1`. Mecânica do uvicorn: peer TCP fora da lista → `X-Forwarded-For`/`X-Forwarded-Proto` são **ignorados**; peer confiável → caminha o XFF **da direita para a esquerda** e devolve o primeiro host **não** confiável; com `*` devolve o item **mais à esquerda** (forjável pelo cliente). Por isso o proxy sempre **ANEXA** o IP que observou e nunca repassa o XFF cru do cliente. Ver AD-032/AD-036.
-- `DB_SSLMODE` é anexado/sobrescrito na DSN direta (`app/db/session.py::apply_sslmode`) para Postgres gerenciado (ex.: `require`); não hardcode SSL no código. **Nunca** aplique `DB_SSLMODE` ao `DATABASE_URL_POOLER`: o pgbouncer local não tem certificado e o `asyncpg` faria TLS contra ele (falha no boot).
+- **TLS é requisito de deployment; a app NUNCA termina TLS**: o repo serve HTTP puro e não embute proxy. O proxy reverso / balanceador é externo (Caddy, Nginx, Traefik, Cloudflare Tunnel ou ingress do PaaS). Sem TLS o cookie `Secure` / `__Host-` não volta ao navegador, WebAuthn falha e HSTS não protege nada. O guia de produção agnóstico está em `docs/deploy.md` e o contrato de borda é a AD-036.
+- `FORWARDED_ALLOW_IPS` (consumido pelo `uvicorn --proxy-headers`) deve listar **só** os IPs/redes do proxy real. **Nunca `*`**: qualquer cliente forjaria `X-Forwarded-For` e ganharia um bucket novo de rate limit e poluiria os logs. Exemplos válidos: proxy/tunnel em loopback `127.0.0.1`; rede Docker/overlay privada `172.16.0.0/12` (ou subnet específica do balanceador/proxy). Mecânica do uvicorn: peer TCP fora da lista → `X-Forwarded-For`/`X-Forwarded-Proto` são **ignorados**; peer confiável → caminha o XFF **da direita para a esquerda** e devolve o primeiro host **não** confiável; com `*` devolve o item **mais à esquerda** (forjável pelo cliente). Por isso o proxy sempre **ANEXA** o IP que observou e nunca repassa o XFF cru do cliente. Ver AD-032/AD-036.
+- `DB_SSLMODE` é convertido para `connect_args={"ssl": ...}` em `asyncpg` (`app/db/session.py::split_asyncpg_dsn_and_ssl` na API e `migrations/env.py`) e anexado via `apply_libpq_sslmode` no worker Procrastinate (`psycopg3`). **Nunca** aplique `DB_SSLMODE` ao `DATABASE_URL_POOLER` local sem TLS.
 - **Pooler (pgbouncer)**: só a API usa `DATABASE_URL_POOLER` (vazio = DSN direto, comportamento padrão). `worker` e `migrate` continuam diretos: o Procrastinate usa `LISTEN/NOTIFY` e conexão persistente, que em `pool_mode=transaction` falham em silêncio, e o Alembic faz DDL. O serviço `pgbouncer` sobe sem `profiles:` (sempre no ar) mas **não tem efeito** enquanto a env não for setada. Ver AD-037.
 - **Passkey é vinculada ao usuário do pending**: lookup e update usam `credential_id AND user_id` (`PASSKEY_LOOKUP_SQL`/`PASSKEY_UPDATE_SQL`). Sem o predicado de `user_id`, a passkey do atacante verifica contra o challenge da vítima e a sessão sai para a vítima — account takeover. Não simplifique para lookup só por `credential_id`.
-- `GET /users` e `POST /users/enqueue-email` são **superuser-only** (`Depends(require_superuser)` → 403). `DELETE /users/{id}` permite o próprio usuário ou superuser.
-- Em prod, `SecurityHeadersMiddleware` adiciona HSTS (`max-age=31536000; includeSubDomains`) e a CSP (`build_csp_policy`, que parte de `CSP_POLICY` e libera automaticamente a origin de `SENTRY_DSN` e origens extras de `CSP_CONNECT_SRC` em `connect-src`); em local/dev não entram (quebrariam o HMR do Vite). `docs_url`/`redoc_url`/`openapi_url` são `None` em prod — `/api/docs`, `/api/redoc` e `/api/openapi.json` não existem.
+- **Autorização ABAC**: toda permissão vive em `apps/api/app/permissions/rules.py` (`Rule`, `Action`, `Resource`, `Actor` com `org_id`/`org_role`, `require(...)`, `scope_for(...)`). `user:list` e `email:create` exigem `Role.ADMIN`; `user:delete` permite o próprio usuário ou `Role.ADMIN`; `organization` e `membership` exigem organização ativa e validam `org_role` (`owner`/`admin`/`member`). Nunca adicione checagens imperativas isoladas de `is_superuser` nas rotas.
+- **CSRF e cookie `__Host-`**: em produção com `COOKIE_SECURE=true` e `USE_HOST_COOKIE_PREFIX=true`, o cookie recebe prefixo `__Host-`. Métodos mutáveis autenticados por cookie são protegidos pelo `CsrfOriginMiddleware` em ASGI puro (`Origin`/`Sec-Fetch-Site`/`Referer`).
+- Em prod, `SecurityHeadersMiddleware` (ASGI puro) adiciona HSTS (`max-age=31536000; includeSubDomains`) e a CSP (`build_csp_policy`, que parte de `CSP_POLICY` e libera automaticamente a origin de `SENTRY_DSN` e origens extras de `CSP_CONNECT_SRC` em `connect-src`); em local/dev não entram (quebrariam o HMR do Vite). `docs_url`/`redoc_url`/`openapi_url` são `None` em prod — `/api/docs`, `/api/redoc` e `/api/openapi.json` não existem.
 - `/favicon.ico` e `/favicon.svg` são servidos do `dist/` (`FileResponse`, com 404 se nenhum existir).
 
 ### Imagem, saúde e boot
@@ -156,10 +158,9 @@ Este arquivo se aplica à raiz do repositório e a todos os diretórios abaixo d
 - Liveness ≠ readiness: `/api/v1/livez` não toca o banco (liveness decide restart); `/api/v1/healthz` checa o banco e devolve **503** + `degraded`/`db=false` (readiness é para proxy/LB). O HEALTHCHECK do container é o **livez** — se fosse o readiness, uma queda do Postgres reiniciaria um processo saudável.
 - `worker` e `migrate` desligam o healthcheck da imagem (`healthcheck: disable: true`): não servem HTTP.
 - Papéis do entrypoint: `migrate` (one-shot, roda `alembic upgrade head`), `api`, `worker`. api/worker **não** rodam migration (evita corrida). A espera do Postgres usa `pg_isready` (fallback TCP) e **termina com `exit 1`** ao estourar.
-- `API_INTERNAL_PORT` é a porta interna do container; `API_PORT` é a porta publicada no host. O `docker-compose.yml` (artefato de deploy) **não publica porta nenhuma** em `api`/`postgres` — só `expose:`. As portas de host saem do `docker-compose.override.yml` (`127.0.0.1:${API_PORT:-8000}:8000`, `127.0.0.1:${POSTGRES_PORT:-5432}:5432`), que o `docker compose` **auto-mescla sem `-f`**; o Coolify e o CI usam `-f docker-compose.yml` e ignoram o override. O proxy do Coolify fala com o container pelo IP da rede Docker, nunca por porta do host.
-- **Compose para deploy**: `postgres`, `pgbouncer`, `migrate`, `api` e `worker` **não têm `profiles:`**. Não reintroduza — o Coolify roda `docker compose up -d` sem `--profile` (bug #6395) e serviço com profile não sobe. Não reintroduza bind-mount de `./apps/api` ou `./scripts` sobre a imagem: a imagem buildada é a fonte da verdade e o bind-mount mascararia o artefato (o compose só mantém o mount read-only de `./scripts/postgres-init`).
-- **Coolify trata o compose como 1 resource** e, na v4.5.0, **não tem rolling update nem réplicas** (compose com `scale`/`replicas` > 1 é rejeitado) → downtime curto por deploy. O status agregado pode aparecer como `running:unknown` (a UI não parseia health de compose — é cosmético): verifique por `/api/v1/healthz` + `docker compose ps`. A ordem `migrate → api/worker` vem do `depends_on` do compose (o pre-deployment command da Coolify é pulado na 1ª deploy). Ver AD-036.
-- **Deploy Modular no Coolify (Sem Compose em Produção)**: para ecossistemas com múltiplos serviços satélites (GrowthBook, Mautic, Listmonk), o deploy em produção é feito via recursos independentes (**Database** PostgreSQL nativo + **Application** via Dockerfile para API + **Application** para Worker). A observabilidade roda externa ao stack (Modo B → homelab via HTTPS). As migrations rodam manualmente sob demanda (`alembic upgrade head` via exec ou task one-off). O `docker-compose.yml` da raiz permanece no repo servindo ao desenvolvimento local (`just init`/`just up`) e à validação em CI. Ver `docs/deploy.md` ("Deploy Modular no Coolify").
+- `API_INTERNAL_PORT` é a porta interna do container; `API_PORT` é a porta publicada no host. O `docker-compose.yml` (artefato de deploy) **não publica porta nenhuma** em `api`/`postgres` — só `expose:`. As portas de host saem do `docker-compose.override.yml` (`127.0.0.1:${API_PORT:-8000}:8000`, `127.0.0.1:${POSTGRES_PORT:-5432}:5432`), que o `docker compose` **auto-mescla sem `-f`**; deployments em produção e o CI usam `-f docker-compose.yml` e ignoram o override.
+- **Compose para deploy**: `postgres`, `pgbouncer`, `migrate`, `api` e `worker` **não têm `profiles:`**, garantindo subida padrão com `docker compose up -d` sem flags extras. Não reintroduza bind-mount de `./apps/api` ou `./scripts` sobre a imagem: a imagem buildada é a fonte da verdade e o bind-mount mascararia o artefato (o compose só mantém o mount read-only de `./scripts/postgres-init`).
+- **Deploy desacoplado em Produção**: em plataformas de containers/PaaS (ex.: Guará Cloud, Fly.io, Render, Kubernetes), recomenda-se provisionar o PostgreSQL 18 isolado, rodar `/app/scripts/entrypoint.sh migrate` como job de pré-deploy e executar API (`/app/scripts/entrypoint.sh api`) e Worker (`/app/scripts/entrypoint.sh worker`) como serviços separados. A observabilidade envia via OTLP/HTTPS para a **LGTM Stack** + **Rustrak**. O `docker-compose.yml` da raiz serve ao desenvolvimento local (`just init`/`just up`), validação no CI e deploys em host único. Ver `docs/deploy.md` e `docs/operacoes.md`.
 - `env_file: .env` é **obrigatório** em `migrate`, `api` e `worker`. Em clone fresco, `just validate-compose` (e o job `compose` do CI) materializam um `.env` temporário a partir do `.env.example` e o removem no fim; para uso real, `cp .env.example .env` e preencha os segredos. O `pgbouncer` não monta `.env`: recebe só as credenciais interpoladas do compose (`POSTGRES_*`) e a API recebe `DATABASE_URL_POOLER` (vazio por default = DSN direto).
 - O job `docker` do CI **mede o tamanho real da imagem** e falha acima do teto (700 MB): a imagem atual mede **294,7 MB**. A estimativa local (~250–450 MB) era chute; quem manda é o gate.
 - O mesmo job **boota o stack** (`docker compose up -d` → readiness `db=true` → `alembic_version` → worker vivo → `select 1` via pgbouncer): build+scan não pega entrypoint quebrado (exit 127), migration que não aplica nem health que não volta. Foi o boot que expôs os dois bugs abaixo — nenhum dos dois era visível em build, lint ou unit test.
@@ -169,7 +170,7 @@ Este arquivo se aplica à raiz do repositório e a todos os diretórios abaixo d
 
 ### Backup e restauração
 
-- **Backup em Produção (Coolify)**: no deploy modular oficial (PostgreSQL como recurso nativo Database da Coolify), o backup é feito diretamente pela interface do Coolify para S3/Cloudflare R2 via `pg_dump` lógico (com agendamento cron nativo, histórico e alertas, sem downtime e sem parar o container).
+- **Backup em Produção**: em PostgreSQL gerenciado, ative snapshots/PITR do provedor; opcionalmente ou em VPS/Compose, agende `scripts/backup.sh` enviando dumps criptografados para S3/Cloudflare R2.
 - **Backup no host / testes**: os scripts `scripts/backup.sh` e `restore.sh` continuam disponíveis para dumps manuais e restaurações. `test-restore.sh` é a prova de integridade (cria bancos temporários, faz backup→restore e confere MD5, count, constraints e sequências), executado localmente via `just test-restore` e no CI pelo job `restore-test`.
 - `POSTGRES_CONTAINER` (ex.: `postgres`) coloca `backup.sh`/`restore.sh` no **modo container**: `pg_dump`/`pg_restore` rodam por `docker compose -f "$BACKUP_COMPOSE_FILE" exec -T` (sem porta publicada no host e sem client `pg_*` na máquina); `BACKUP_COMPOSE_FILE` aponta para o compose implantado (default `<repo>/docker-compose.yml`). Sem `POSTGRES_CONTAINER` o modo host exige `POSTGRES_HOST`/`POSTGRES_PORT` alcançáveis. Não use `COMPOSE_FILE` para isso: é variável do próprio Docker Compose.
 - O dump é criado com `umask 077`/`chmod 600` (contém hashes de senha, TOTP cifrado e PII). `BACKUP_ENCRYPT_PASSPHRASE` o cifra (`openssl enc -aes-256-cbc -pbkdf2`, extensão `.dump.enc`); sem ela o script avisa que o arquivo sai em claro. `BACKUP_KEEP_COUNT` (default 14) é a retenção local; `BACKUP_KEEP_DAYS` é a remota.
@@ -215,9 +216,9 @@ Use a menor matriz que cubra a mudança e rode `just ci` antes de submeter alter
 
 | Mudança | Checks necessários |
 |---|---|
-| Backend | `just test && just lint && just typecheck` |
-| Auth, segurança ou código sensível |Checks anteriores + `just bandit` |
-| Frontend | `just web-typecheck && just web-lint` |
+| Backend | `just test && just test-integration && just lint && just typecheck` |
+| Auth, segurança ou código sensível | Checks anteriores + `just bandit` |
+| Frontend | `just web-typecheck && just web-lint && just web-test` |
 | Build, bundle ou rotas do frontend | Checks do frontend + `just web-build` |
 | Fluxo E2E | `just e2e` (pula o que exige backend) · `just e2e-mock` (só mocks; é o que o CI roda) · `just e2e-full` (stack real) |
 | Schema Pydantic, rota ou contrato OpenAPI | `just web-types && just check-schema` (o `check-schema` falha se alguma resposta de rota ficar sem contrato tipado) |
@@ -228,3 +229,14 @@ Use a menor matriz que cubra a mudança e rode `just ci` antes de submeter alter
 | Backup ou restauração | `bash -n scripts/backup.sh scripts/restore.sh scripts/test-restore.sh` + `just test-restore` (roda em container; exige Docker, não client no host) |
 
 `just ci` inclui `just semgrep` (SAST), as auditorias de dependências e `just e2e-mock`; não inclui build do frontend, E2E contra a stack real, build Docker, Trivy nem o teste de restauração; rode esses checks quando a mudança os alcançar. O pre-commit não substitui `just ci`.
+
+<!-- TEMPLATE-ONLY:START — apague tudo daqui até TEMPLATE-ONLY:END ao clonar o template para um projeto real -->
+## 6. Modo template (apague esta seção ao clonar)
+
+Vale **somente** enquanto este repositório for o template em si. Em um projeto derivado esta seção não existe; se existir, ignore-a e avise o usuário para apagá-la.
+
+- **A baseline de migration é editável.** Sem projeto em produção, `apps/api/migrations/versions/0001_initial_schema.py` pode ser editada diretamente (foi assim que entraram organizações, `auth_tokens`, `email_verified_at`, `reauth_at`). Mantenha um único baseline limpo em vez de acumular `0002…000N`. Ao editar: mantenha os modelos ORM em sincronia (o `alembic check` da suíte de integração falha com drift) e ajuste `test_migration_portability.py` se a estrutura mudar. Isso **substitui** a regra "não edite migration aplicada" apenas neste modo.
+- **Projetos já criados a partir de versão anterior não recebem a mudança de baseline**: devem portá-la por migration nova. Registre aqui mudanças de baseline relevantes. Quando houver adotantes que precisam de upgrade, congele a `0001` e use migrations aditivas também no template.
+- **A suíte de integração usa testcontainers** (`postgres:18-alpine`) e precisa de Docker. No CI (`CI=true`) falta de Docker **falha** o job; localmente sem Docker ela é **pulada** — então nada em `apps/api/tests/integration/` está provado até o CI rodar. Não declare essa suíte como verificada sem ter visto o CI verde.
+- **Limitações conhecidas**: adicionar membro à organização é por e-mail de usuário já cadastrado, sem convite com aceite (há rate limit contra sondagem de e-mails); o E2E mockado não cobre `/organization` nem `/verify-email` (há testes de componente em Vitest).
+<!-- TEMPLATE-ONLY:END -->

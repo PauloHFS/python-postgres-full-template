@@ -1,8 +1,8 @@
 # Tuning e escala
 
-Guia de operação para quem já colocou o template em produção e precisa decidir **quando e o que** aumentar. O alvo é o deploy padrão: 1 VPS com Coolify, PostgreSQL 18 no mesmo host, `api` + `worker` + `migrate` em Compose. A aplicação é stateless (a sessão é uma linha na tabela `sessions` e o cookie carrega só o token opaco), então escalar horizontalmente não exige mudança de código nem sticky session — o que muda é o desenho do deploy.
+Guia de operação para quem já colocou o template em produção e precisa decidir **quando e o que** aumentar. O alvo é uma VPS/VM ou PaaS gerenciado com PostgreSQL 18 dedicado e processos `api` + `worker` + `migrate` via container. A aplicação é stateless (a sessão é uma linha na tabela `sessions` e o cookie carrega só o token opaco), então escalar horizontalmente não exige mudança de código nem sticky session — o que muda é o desenho do deploy.
 
-**Fora de escopo**: PITR (a Coolify não oferece; o caminho confiável de restore é o dump lógico do repo), multi-engine (Postgres é a única fonte de estado, por AD-001), multi-node/Kubernetes e tuning interno do planner além dos knobs abaixo. Números de capacidade são **estimativas** para dimensionar, não benchmark assinado: meça no seu workload antes de comprar hardware.
+**Fora de escopo**: multi-engine (Postgres é a única fonte de estado, por AD-001), tuning específico de orquestradores multi-cluster e otimizações internas do planner além dos knobs abaixo. Números de capacidade são **estimativas** para dimensionar, não benchmark assinado: meça no seu workload antes de comprar hardware.
 
 ---
 
@@ -56,7 +56,7 @@ O que cada um faz, em uma linha:
 - `log_min_duration_statement`: loga query acima de 500 ms — o começo de qualquer investigação.
 - `jit`: compilação em tempo de execução; desligado para OLTP curto.
 
-**Onde aplicar**: já está no `command:` do serviço `postgres` do **compose**, versionado junto do projeto (sobrevive a recreate e o Coolify não sobrescreve). Os dois knobs que dependem da RAM vêm do `.env` (a tabela acima é a referência):
+**Onde aplicar**: já está no `command:` do serviço `postgres` do `docker-compose.yml`, versionado junto do projeto (sobrevive a recriação do container). Os dois knobs que dependem da RAM vêm do `.env` (a tabela acima é a referência):
 
 ```yaml
   postgres:
@@ -148,9 +148,9 @@ Só a **API** usa o pooler, via DSN separada (`DATABASE_URL_POOLER`). Sem essa e
 | `pool_pre_ping` | `True` (fixo) | — | Descarta conexão morta antes de usar; já ligado no engine. |
 | `pool_recycle` | — | — | Defina (ex.: 300 s, regra prática) quando há pgbouncer na frente: reiniciar o pooler invalida as conexões do app. |
 
-**bcrypt custa CPU de propósito**: cost **12** leva **~100–160 ms por hash**; em ~3 vCPU são **~12 hashes/s** no total. O rate limit de login (**IP 5/60 s + conta 10/300 s**) mantém o login normal longe desse teto — só uma rajada de **credential stuffing** aperta a CPU. Não baixe o cost para “ganhar performance”: o rate limit é a proteção, e abaixo de 12 o custo de quebrar hash offline cai junto.
+**bcrypt custa CPU de propósito**: cost **12** leva **~100–160 ms por hash** e roda fora do event loop via `asyncio.to_thread` (não trava outras requests concorrentes); em ~3 vCPU são **~12 hashes/s** no total. O rate limit de login (**IP 5/60 s + conta 10/300 s**) mantém o login normal longe desse teto — só uma rajada de **credential stuffing** aperta a CPU. Não baixe o cost para “ganhar performance”: o rate limit é a proteção, e abaixo de 12 o custo de quebrar hash offline cai junto.
 
-**Timeouts**: `db_pool_timeout=30` (acima). `uvicorn` mantém **keep-alive de 5 s** (default) — ok atrás de proxy. Se o proxy do Coolify/Cloudflare tem timeout menor que isso, o keep-alive é irrelevante; se for maior, 5 s evita segurar conexão ociosa.
+**Timeouts**: `db_pool_timeout=30` (acima). `uvicorn` mantém **keep-alive de 5 s** (default) — ok atrás de proxy reverso (Caddy, Nginx, Traefik, Cloud Load Balancer). Se o proxy tiver timeout menor que isso, o keep-alive é irrelevante; se for maior, 5 s evita segurar conexão ociosa.
 
 ---
 
@@ -231,26 +231,14 @@ RELOAD;          -- recarrega a config
 
 **A alavanca é o banco, nunca a API.** Como a API é stateless, colocá-la em outra máquina é seguro; mas sem resolver o Postgres você só distribui a mesma fila.
 
-### O que a Coolify v4.5.0 não dá
+### Deploy em Compose vs. Processos/Containers Separados
 
-- **Rolling update nem réplicas** em Compose: `scale`/`replicas` > 1 é rejeitado; cada deploy recria os containers e há **downtime curto**.
-- **Deploy marcado FINISHED antes do healthcheck**: o painel diz que terminou antes de a app estar saudável; confirme por `/api/v1/healthz` (`db=true`) e `docker compose ps`.
-- **Sem PITR**: o restore devolve a última cópia.
-- **Saúde por resource é cosmética**: o status agregado pode aparecer `running:unknown` porque a UI não parseia o health do compose.
-
-### O que ela dá
-
-- **Backup nativo de Database** (S3/R2 via `pg_dump`), configurável direto na aba Backups do recurso PostgreSQL (com agendamento cron, sem derrubar o banco e sem "Stop during backup");
-- **Backup de volume** (S3/R2 para outros serviços);
-- **proxy e certificados** (Traefik), inclusive DNS-01;
-- **log drains**;
-- **Sentinel**.
-
-O backup nativo do Coolify para Databases gera dumps lógicos via `pg_dump` para o R2/S3. Em paralelo, o repositório mantém seus scripts de restauração e prova de integridade (`scripts/backup.sh`, `restore.sh` e `test-restore.sh`), provados por `just test-restore` e pelo job `restore-test` do CI.
+- **Compose único (`docker-compose.yml`)**: simples para começar em 1 VM, porém `restart` ou upgrades sem blue/green causam breve indisponibilidade e o Postgres divide recursos com a app.
+- **Containers / serviços separados (PaaS, Guará Cloud, Kubernetes ou VMs distintas)**: permite escalar réplicas da `api` com healthcheck em `/api/v1/healthz`, rodar o `worker` separado, usar Postgres gerenciado com PITR e aplicar migrations como job de pré-deploy (`alembic upgrade head`).
 
 ### Postgres gerenciado e serverless
 
-- **Alembic e worker precisam de `?sslmode=require` dentro do `DATABASE_URL`**: o `apply_sslmode` só cobre o engine da API; esses dois consumidores usam a DSN crua.
+- **`DB_SSLMODE` e `DATABASE_URL`**: defina `DB_SSLMODE=require` (ou inclua na `DATABASE_URL`) — o app converte `sslmode` automaticamente tanto para `asyncpg` (`connect_args`) na API e no Alembic quanto para `psycopg3` no worker Procrastinate. Nunca passe `DB_SSLMODE` ao `DATABASE_URL_POOLER` local sem TLS.
 - **Neon (serverless)**: o pooler vem gerenciado, mas toda request autenticada paga **RTT (30–100+ ms cross-region)**, o **cold start** (desligue scale-to-zero) e o **endpoint pooler quebra o worker** (transaction mode + `LISTEN`) — worker no endpoint **direct**.
 - **RDS** tem PITR; **Cloud SQL** tem read pools.
 - **Custo escondido**: sem peering/VPN, cada query paga RTT público. Banco no mesmo host é mais rápido; banco fora da VPS é mais caro por request e mais seguro contra OOM.

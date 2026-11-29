@@ -1,8 +1,8 @@
 name: deploy
 
 # Publica a imagem no GHCR sob demanda (workflow_dispatch) ou em tags de release (v*).
-# No dia a dia o deploy roda direto no Coolify via docker-compose.yml (apos o ci.yml
-# validar testes, SAST, Trivy e o boot do stack).
+# O deploy em produção pode consumir diretamente a imagem publicada no GHCR ou
+# buildar a partir do Dockerfile no provedor alvo (após o ci.yml validar testes, SAST, Trivy e o boot do stack).
 on:
   workflow_dispatch:
   push:

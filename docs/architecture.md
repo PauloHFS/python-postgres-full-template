@@ -243,8 +243,8 @@ Quando algum desses virar realidade, é hora de:
 
 **Context**: o app precisa de tracing, métricas, logs e error tracking sem ficar preso a um
 vendor e sem carregar containers locais pesados de observabilidade no `docker-compose.yml`
-da aplicação. A observabilidade central roda fora do repo (stack no homelab `brainiac`:
-Alloy → Tempo/Prometheus/Loki + Rustrak via HTTPS).
+da aplicação. A observabilidade central roda fora do repo (**LGTM Stack** com Grafana Alloy →
+Tempo/Mimir/Prometheus/Loki + **Rustrak** via HTTPS, ou qualquer coletor OTLP compatível).
 
 **Decision**:
 - `app.core.observability` ativa OTel SDK (FastAPI, SQLAlchemy, logging) exportando
@@ -260,9 +260,8 @@ Alloy → Tempo/Prometheus/Loki + Rustrak via HTTPS).
 - App nunca importa o vendor diretamente — sempre OTLP HTTP / Sentry SDK.
 
 **Consequences**:
-- O mesmo app envia telemetria por HTTPS para o homelab (`otlp.02092000.xyz` /
-  `rustrak.02092000.xyz`) ou para qualquer collector OTLP HTTP padrão (Grafana Cloud,
-  Honeycomb, etc.).
+- O mesmo app envia telemetria por HTTPS para sua **LGTM Stack + Rustrak** ou para qualquer
+  collector OTLP HTTP padrão (Grafana Cloud, Honeycomb, etc.).
 - O bundle do frontend nunca recebe `OTLP_INGEST_TOKEN`; apenas o DSN público do Rustrak.
 - Sem `OTEL_EXPORTER_OTLP_ENDPOINT` / `SENTRY_DSN` / `VITE_SENTRY_DSN`, o custo é
   praticamente zero (no-op).
@@ -1090,9 +1089,9 @@ navegador pedia `/favicon.svg`.
 
 ---
 
-## AD-030 · Autorização dos endpoints de usuário e e-mail (superuser-only)
+## AD-030 · Autorização dos endpoints de usuário e e-mail (superseded pelo motor ABAC)
 
-**Status**: current.
+**Status**: superseded by ABAC (`app/permissions/`).
 
 **Context**: `GET /users` listava todos os usuários para qualquer sessão autenticada e
 `POST /users/enqueue-email` permitia que qualquer conta usasse o relay SMTP para mandar
@@ -1100,18 +1099,12 @@ e-mail arbitrário — enumeração de PII e abuso de envio. O `DELETE /users/{i
 regra correta (o próprio usuário ou superuser), mas os outros dois não tinham nenhuma.
 
 **Decision**:
-- `require_superuser(user: CurrentUser)` levanta `403` quando `user.is_superuser` é falso.
-- `GET /users` e `POST /users/enqueue-email` declaram `Depends(require_superuser)`.
-- `DELETE /users/{id}` continua permitindo o próprio usuário ou superuser.
-- O enqueue mantém o rate limit por IP (`users.enqueue_email`, 5/60s) e o rate limit por
-  job (`email.send`, 20/60s por usuário).
+- Inicialmente os endpoints usavam uma dependency de superuser-only (`403` quando `user.is_superuser` é falso).
+- Com a introdução do motor ABAC centralizado em `apps/api/app/permissions/` (`Actor`, `rules.py`, `require(...)`, `scope_for(...)`), todas as permissões passaram a ser avaliadas de forma declarativa (incluindo `user:list`, `user:read`, `user:update`, `user:delete`, `email:create`, `organization:*` e `membership:*`), eliminando checagens imperativas isoladas nas rotas.
 
 **Consequences**:
-- Listar usuários e disparar e-mail deixam de ser superfície para conta comum; o `403` é
-  o mesmo shape para os dois endpoints e não revela se a conta existe.
+- Listar usuários e disparar e-mail seguem restritos ao papel administrativo (`Role.ADMIN`); a política é exportada pelo `/api/v1/permissions/me` e espelhada pelo `<Can>` no React.
 - O admin é criado pelo CLI (`python -m app.cli seed` / `create-user`), não por uma rota pública.
-- A autorização é dependency declarada na rota, então o Semgrep/contrato continuam vendo
-  a rota normalmente.
 
 ---
 
@@ -1305,26 +1298,23 @@ entregar uma imagem com trilha verificável.
 **Status**: current.
 
 **Context**: a app serve **HTTP puro** (AD-028/AD-029) e TLS é requisito de deployment, não
-de código. O alvo real é uma VPS com **Coolify** na frente de Cloudflare (proxy laranja ou
-Tunnel). Sem um contrato explícito de borda, cada deploy reinventa onde termina o TLS, quem
-manda os headers de segurança e como o IP do cliente chega ao rate limit — e as duas
+de código. Sem um contrato explícito de borda, cada ambiente (PaaS como Guará Cloud, Fly.io,
+Render, Kubernetes ou VPS com Caddy/Nginx/Traefik + Cloudflare) reinventa onde termina o TLS,
+quem manda os headers de segurança e como o IP do cliente chega ao rate limit — e as duas
 últimas decisões erram em silêncio (HSTS/CSP duplicados quebram o app; `FORWARDED_ALLOW_IPS`
 errado fura o throttle). A AD-005 (a app serve o SPA), a AD-029 (HSTS/CSP em prod) e a
-AD-032 (proxy confiável) continuam vigentes; esta ADR as conecta ao caminho de deploy.
+AD-032 (proxy confiável) continuam vigentes; esta ADR as conecta ao caminho de deploy agnóstico.
 
 **Decision**:
-- **O proxy é externo ao repo**: o Coolify entrega Traefik v3.7 por padrão (trocável por
-  Caddy ou "none" na UI); Cloudflare Tunnel é a alternativa de borda. O repositório não
-  embute Caddy nem `cloudflared` e **a app nunca termina TLS** — nem no uvicorn, nem por
-  configuração condicional.
+- **O proxy é externo ao repo**: o reverse proxy/load balancer pertence à infraestrutura de
+  deploy (Traefik, Caddy, Nginx, Cloudflare Tunnel ou ingress do provedor PaaS). O repositório
+  não embute proxy e **a app nunca termina TLS** — nem no uvicorn, nem por configuração condicional.
 - **O repo entrega o contrato, não o proxy**: compose com os serviços core sem profile,
-  **nenhuma porta publicada no host** (o `docker-compose.yml` só tem `expose:`; as portas de
-  host vêm do `docker-compose.override.yml`, mesclado automaticamente pelo `docker compose`
-  sem `-f`), `FORWARDED_ALLOW_IPS` explícito e a doc operacional no
-  `docs/deploy.md` ("Implantar no Coolify"). A imagem buildada é a fonte da verdade: nada de
-  bind-mount de `apps/api`/`scripts` mascarando o artefato.
-- O Coolify fala com o container pelo **IP na rede Docker**, não pela porta publicada no
-  host — por isso o compose de deploy não precisa (e não deve) publicar `ports:`.
+  **nenhuma porta publicada no host** no `docker-compose.yml` (só `expose:`; as portas locais
+  vêm do `docker-compose.override.yml`, mesclado automaticamente sem `-f`), `FORWARDED_ALLOW_IPS`
+  explícito e o guia agnóstico em `docs/deploy.md`. A imagem buildada é a fonte da verdade:
+  nada de bind-mount de `apps/api`/`scripts` mascarando o artefato.
+- O proxy/ingress fala com o container na porta interna `8000` pela rede privada ou loopback.
 
 **Contrato de cabeçalhos e confiança**:
 - O uvicorn (`--proxy-headers`) só olha `X-Forwarded-For`/`X-Forwarded-Proto` quando o peer
@@ -1333,75 +1323,46 @@ AD-032 (proxy confiável) continuam vigentes; esta ADR as conecta ao caminho de 
   primeiro host **não** confiável. Com `*` ele devolve o item **mais à esquerda** — que o
   cliente controla. Por isso **`*` é proibido** e o proxy deve sempre **ANEXAR** o IP que
   observou, nunca repassar o XFF cru do visitante.
-- Os três valores válidos de `FORWARDED_ALLOW_IPS`: `127.0.0.1` (proxy no host ou
-  `cloudflared` em loopback), `172.16.0.0/12` (Coolify: o Traefik tem IP **dinâmico** na
-  rede do recurso, sem subnet fixa, e não existe env var oficial do Coolify com esse IP) e
-  de novo `127.0.0.1` (Cloudflare Tunnel).
-- O Traefik default do Coolify **apaga** os `X-Forwarded-*` do peer e **anexa** o próprio
-  peer. Para preservar o IP do visitante com Cloudflare na frente, configure
-  `--entrypoints.{http,https}.forwardedHeaders.trustedIPs=<ranges IP da Cloudflare>` nos
-  comandos custom do proxy (o Coolify os preserva). Sem isso a app enxerga só o IP da borda
-  CF ou o do proxy.
-- A borda Cloudflare anexa o IP real no fim do XFF; `CF-Connecting-IP` é o header de IP real
-  (o `X-Real-IP` é removido).
+- Exemplos de `FORWARDED_ALLOW_IPS`: `127.0.0.1` (proxy/tunnel em loopback no mesmo host) ou o
+  CIDR da subnet privada do proxy/load balancer (ex.: `172.16.0.0/12`, `10.0.0.0/8`).
+- Quando houver Cloudflare na frente do reverse proxy, configure o proxy para confiar nos
+  ranges de IP da Cloudflare ao encaminhar `X-Forwarded-*` (ou `CF-Connecting-IP`).
 
 **Matriz de responsabilidades**:
 
 | Camada | Responsabilidade |
 |---|---|
-| Proxy (Traefik/Caddy do Coolify, Cloudflare Tunnel) | terminação TLS, redirect 80→443, HTTP/2 e HTTP/3, compressão, access log |
-| App (FastAPI) | HSTS, CSP, authn/authz, throttle por IP **e** por conta, validação de entrada, audit log, cookie de sessão |
+| Proxy / Ingress externo (Caddy, Nginx, Traefik, PaaS LB, Cloudflare Tunnel) | terminação TLS, redirect 80→443, HTTP/2 e HTTP/3, compressão, access log |
+| App (FastAPI) | HSTS, CSP, verificação de Origin CSRF, authn/authz, throttle por IP **e** por conta, validação de entrada, audit log, cookie de sessão |
 
 - **HSTS e CSP ficam NA APP** (AD-029). O proxy **não injeta headers de segurança**: a CSP
   evolui junto com o front (o `dist/` é servido pela própria app, AD-005), e duas CSPs se
   intersectam — a mais restritiva vence e quebra o app em silêncio, sem erro no deploy.
-- O throttle de borda do Cloudflare Free é grosseiro demais (1 regra, janela de 10 s, sem
-  campo de conta); o **rate limit da aplicação** (AD-009/AD-031) é o principal.
+- O throttle de borda (ex.: Cloudflare) é complementar; o **rate limit da aplicação** (AD-009/AD-031) é o principal.
 
 **Consequences**:
-- `postgres`, `pgbouncer`, `migrate`, `api` e `worker` **sem `profiles:`**: o Coolify roda
-  `docker compose up -d` sem `--profile` (bug #6395) e serviço com profile não sobe.
-- `api` e `postgres` **não publicam porta no host**: o `docker-compose.yml` (artefato de deploy)
-  traz só `expose:`; as portas de host (`127.0.0.1:${API_PORT:-8000}:8000`,
-  `127.0.0.1:${POSTGRES_PORT:-5432}:5432`) vêm do `docker-compose.override.yml`, que o
-  `docker compose` auto-mescla **sem `-f`** — o Coolify e o CI passam `-f docker-compose.yml` e o
-  ignoram. A internet fala com o proxy, nunca com o container.
+- `postgres`, `pgbouncer`, `migrate`, `api` e `worker` **sem `profiles:`** no compose base para
+  que `docker compose up -d` suba o stack padrão sem flags extras.
+- `api` e `postgres` **não publicam porta no host** no `docker-compose.yml`: as portas de dev local
+  (`127.0.0.1:${API_PORT:-8000}:8000`, `127.0.0.1:${POSTGRES_PORT:-5432}:5432`) vêm do
+  `docker-compose.override.yml`, ignorado no CI e em produção com `-f docker-compose.yml`.
 - O compose não monta o código-fonte sobre a imagem: a imagem é o artefato que o CI mediu e
-  assinou (AD-035), e bind-mount a mascararia.
-- Deploy e borda documentados em `docs/deploy.md`, não espalhados em comentários de compose.
+  assinou (AD-035).
+- Deploy e borda documentados de forma agnóstica em `docs/deploy.md`.
 
 **Limites conhecidos**:
-- Cloudflare corta corpo em **100 MB** (413) e leitura em **125 s** (524): upload grande vai
-  por **URL pré-assinada do R2** e resposta HTTP rápida (job assíncrono).
-- O IP do proxy do Coolify é dinâmico → CIDR, nunca IP exato.
-- O Traefik default apaga o XFF do peer → sem `trustedIPs` o IP real se perde com Cloudflare.
-- ACME HTTP-01 **não completa** atrás de Cloudflare nem de tunnel → DNS challenge ou Origin
-  Certificate.
-- Rate limit de borda do plano Free não substitui o da app.
-- Compose na Coolify v4.5.0 **não tem rolling update nem réplicas** (`scale`/`replicas` > 1 é
-  rejeitado) → cada deploy recria os containers, com downtime curto. A Coolify também marca o
-  deploy **FINISHED antes do healthcheck** (não espera `--wait`) e renomeia `container_name`,
-  projeto e volumes.
-- O status agregado do resource compose pode aparecer como `running:unknown`: é **cosmético** —
-  a UI da Coolify não parseia o health do compose (`exclude_from_hc` é o padrão do serviço
-  one-shot de migration). A saúde real se vê por serviço (Runtime Logs/Terminal), por
-  `/api/v1/healthz` (com `db=true`) e por `docker compose ps`.
-- Backup do banco: o Postgres do compose **não** é database resource da Coolify; o backup nativo
-  é o **backup de volume** do `pgdata` (`tar.gz` do data dir) → S3/R2, com `stop_during_backup`
-  (a Coolify para os containers durante a cópia) para consistência. O restore é **file-level**
-  (exige o mesmo major do Postgres e o banco parado), então o caminho de restore confiável é o
-  dump **lógico** do repo (`scripts/backup.sh`, `just test-restore` e job `restore-test` do CI).
-  Sem PITR em nenhum caminho: restaurar devolve a última cópia — PITR exige outro provider, que o
-  repo não oferece. Como o compose de deploy não publica a porta 5432, o dump lógico em prod roda
-  no **modo container** (`POSTGRES_CONTAINER=postgres`): `pg_dump`/`pg_restore` por
-  `docker compose exec -T`, com o dump (e a cifra/rclone) no host.
-- `FORWARDED_ALLOW_IPS` errado falha **em silêncio**: o rate limit passa a compartilhar um
-  bucket (ou a aceitar IP forjado), sem erro no boot.
+- Se houver Cloudflare na frente, uploads >100 MB (413) e respostas >125 s (524) exigem URL
+  pré-assinada (S3/R2) e job assíncrono.
+- Sem `FORWARDED_ALLOW_IPS` bem ajustado, o rate limit passa a compartilhar um único bucket ou aceitar
+  IP forjado em silêncio.
+- Backup lógico (`scripts/backup.sh`, `just test-restore` e `restore-test` no CI) garante
+  portabilidade e verificação de integridade independente do provedor de banco/PaaS.
 
 **Rejeitados**:
-- **Monólito em compose único no Coolify com múltiplos satélites**: acoplar Postgres, aplicação e serviços de terceiros (GrowthBook, Mautic, Listmonk) num único Compose faz com que qualquer rebuild da app reinicie ou ameace o banco e os satélites. Para ecossistemas com múltiplos serviços, o modelo adotado é o **Deploy Modular** (`docs/deploy.md`): PostgreSQL como resource Database nativo (com backups S3/R2 nativos), API e Worker como Applications via Dockerfile e migrations manuais sob demanda. O `docker-compose.yml` da raiz fica mantido para o desenvolvimento local e validação em CI.
-- Caddy ou `cloudflared` **dentro** do compose: o proxy é do Coolify ou da Cloudflare; o repo
-  não mantém um segundo caminho de borda.
+- **Acoplar Postgres + API + serviços satélites no mesmo Compose de produção**: em produção,
+  prefira Postgres isolado/gerenciado, pre-deploy job para `migrate` e serviços independentes de
+  `api` e `worker`, mantendo o `docker-compose.yml` para dev local e validação em CI.
+- Caddy ou `cloudflared` **dentro** do compose: o proxy é externo à imagem da aplicação.
 - TLS no uvicorn: a app não tem nem deve ter material de chave; o certificado é do proxy.
 - `FORWARDED_ALLOW_IPS="*"`: bypass de rate limit por header spoofing.
 - Servir o `dist/` pelo proxy: a app continua servindo o SPA e a API na mesma origem (AD-005).
@@ -1431,11 +1392,10 @@ Procrastinate (conexão persistente + `LISTEN/NOTIFY` + `FOR UPDATE SKIP LOCKED`
 do Alembic (DDL), que **não** funcionam em `pool_mode=transaction`.
 
 **Decision**:
-- O serviço `pgbouncer` entra no compose **sem `profiles:`** (o Coolify roda
-  `docker compose up -d` sem `--profile`, bug #6395), depois do `postgres` e antes do
-  `migrate`, com `restart: unless-stopped` e `depends_on: postgres` saudável. Fica
-  **sempre no ar**, mas **sem efeito** enquanto `DATABASE_URL_POOLER` não for
-  definido: sem a env a API fala direto no Postgres (o comportamento anterior).
+- O serviço `pgbouncer` entra no compose **sem `profiles:`** para estar sempre disponível
+  no boot padrão, depois do `postgres` e antes do `migrate`, com `restart: unless-stopped` e
+  `depends_on: postgres` saudável. Fica **sempre no ar**, mas **sem efeito** enquanto
+  `DATABASE_URL_POOLER` não for definido: sem a env a API fala direto no Postgres (o comportamento anterior).
 - **Só a API usa o pooler.** `migrate` (Alembic, DDL) e `worker` (Procrastinate)
   continuam com o DSN direto `POSTGRES_*`/`DATABASE_URL`. A API também abre o
   Procrastinate (`defer_async` em `app/main.py`), e por isso o `POSTGRES_HOST`
@@ -1486,8 +1446,7 @@ do Alembic (DDL), que **não** funcionam em `pool_mode=transaction`.
 - A API ganha um hop a mais; worker e migrate seguem diretos e continuam
   consumindo conexões do Postgres (o `max_db_connections=50` deixa folga).
 - Sem `DATABASE_URL_POOLER`, nada muda no runtime, mas a API passa a depender do
-  healthcheck do `pgbouncer` para subir. É o custo de ter o serviço sempre no ar
-  no Coolify.
+  healthcheck do `pgbouncer` para subir quando sobe via `docker-compose.yml`.
 - Dois caminhos de conexão para diagnosticar: `just psql` (admin/sessão, direto) e
   `just psql-pooler` (rota da aplicação). `test-restore` e migrations permanecem
   diretos.
@@ -1573,14 +1532,44 @@ tabela de log opt-in, com o ator vindo do contexto do request.
 
 ---
 
-## Future ADs (open questions)
+## AD-039 · Multi-tenancy (`organizations` + `memberships`), verificação de e-mail e gestão de sessões
 
-- _(none open — all shipped infra is documented above; product-level decisions like
-  2FA enforcement policy and OAuth/SSO live in the project README roadmap)_
-## AD-031 · Autorização ABAC centralizada (`app/core/authz.py`)
+**Status**: current.
 
-**Contexto.** As regras estavam espalhadas (`require_superuser` em `users.py`, `if` inline no delete).
+**Decision**:
+- Tabelas `organizations` e `memberships` (`owner`/`admin`/`member` + `uq_memberships_org_user`)
+  com `sessions.active_org_id` opcional. Todo registro cria automaticamente uma organização
+  pessoal (`is_active_org`) e `get_session_context` resolve sessão + usuário + papel na org
+  ativa em um único `JOIN`, alimentando `Actor.org_id`/`Actor.org_role` no motor ABAC.
+- Verificação de e-mail (`users.email_verified_at`, `/auth/email/verify`, `/auth/email/resend-verification`)
+  com flag `REQUIRE_EMAIL_VERIFICATION` (`false` por default no template).
+- Gestão explícita de sessões ativas em `/api/v1/auth/sessions` (`GET`, `DELETE /{id}`, `POST /revoke-others`).
 
-**Decisão.** Modelo ABAC com uma única fonte de verdade: `Action` (enum), `POLICIES` (funções puras sobre atributos do usuário e do recurso), `can/authorize/require` e `scope_for`, que traduz a política em filtro SQL parametrizado para leituras em lote. Permissões ficam no código (estáticas, revisáveis em PR); deny-by-default; usuário inativo nega tudo.
+---
 
-**Fora de escopo (por ora).** ReBAC (hierarquias) e permissões editáveis em banco/UI.
+## AD-040 · Endurecimento criptográfico, tokens duráveis, ASGI puro e configuração centralizada
+
+**Status**: current.
+
+**Decision**:
+- `DB_SSLMODE` é convertido para `connect_args={"ssl": ...}` em `asyncpg` (API e Alembic) e para libpq
+  no worker Procrastinate; `bcrypt` roda em `asyncio.to_thread` para não bloquear o event loop.
+- Tokens de segurança de auth (`auth_tokens`, tabela `LOGGED`) substituem `UNLOGGED kv_cache` para
+  tokens 2FA, recuperação de senha e verificação de e-mail com consumo atômico (`DELETE/UPDATE ... RETURNING`).
+- Operações sensíveis de 2FA exigem step-up authentication (`POST /api/v1/auth/reauth` com
+  `sessions.reauth_at` ou `current_password`).
+- Middlewares (`SecurityHeadersMiddleware`, `TraceIdMiddleware`, `CsrfOriginMiddleware`) implementados
+  em **ASGI puro**; cookie de sessão usa prefixo `__Host-` em produção com `COOKIE_SECURE=true`.
+- Identidade (`APP_NAME`, `APP_SLUG`, `TOTP_ISSUER`, `SESSION_COOKIE_NAME`) e SMTP centralizados em `Settings` e expostos em `GET /api/v1/config`.
+
+---
+
+## AD-041 · Testes de integração reais (Postgres 18), Frontend com TanStack Query + Vitest
+
+**Status**: current.
+
+**Decision**:
+- Suíte `@pytest.mark.integration` em `apps/api/tests/integration/` testa migrations (`alembic check`),
+  constraints multi-tenant, concorrência de `auth_tokens`, rate limits, filtros SQL ABAC e DLQ contra PostgreSQL 18 real (`just test-integration` e job `backend-integration` no CI).
+- O Postgres vem de **testcontainers** (`postgres:18-alpine` efêmero, fixture de sessão em `tests/integration/conftest.py`); `TEST_DATABASE_URL` tem precedência para usar um banco existente. Sem Docker, a suíte é **pulada** localmente e **falha** quando `CI=true`.
+- Frontend utiliza `@tanstack/react-query` para cache/invalidação de servidor, `<dialog>` nativo acessível (`ConfirmDialog`, `PasswordConfirmModal`) e `vitest` + `@testing-library/react` em `just web-test`.

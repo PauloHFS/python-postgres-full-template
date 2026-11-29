@@ -1,5 +1,5 @@
 # =============================================================================
-# Lean Monorepo — dockerignore.
+# Template Python + Postgres — dockerignore.
 # Sem este arquivo, o `COPY .` leva .venv, __pycache__, node_modules,
 # .git, .env, etc. para a imagem — deixando-a gigante e potencialmente
 # vazando segredos.
