@@ -82,7 +82,7 @@ REQUIRE_EMAIL_VERIFICATION=false
 ```
 
 > [!WARNING]
-> **Banco gerenciado com PgBouncer local**: se ativar `DATABASE_URL_POOLER` apontando para um PgBouncer local sem TLS, não defina `DB_SSLMODE` nesse DSN — `DB_SSLMODE` é aplicado apenas ao `DATABASE_URL` direto e ao `database_url_procrastinate`.
+> **Pooler externo e TLS**: `DB_SSLMODE` é aplicado apenas ao `DATABASE_URL` direto e ao `database_url_procrastinate`, nunca ao `DATABASE_URL_POOLER`. Se o pooler gerenciado exigir TLS, inclua `?sslmode=require` no próprio `DATABASE_URL_POOLER`; se for um PgBouncer local sem TLS, não inclua.
 
 ---
 
@@ -112,7 +112,7 @@ REQUIRE_EMAIL_VERIFICATION=false
 
 ## 5. Opção B — Deploy em VPS via Docker Compose + Caddy / Nginx
 
-Em uma VPS única com Docker, o arquivo [`docker-compose.yml`](../docker-compose.yml) sobe `postgres`, `pgbouncer`, `migrate`, `api` e `worker` sem publicar portas na internet (`expose:` apenas na rede interna Docker).
+Em uma VPS única com Docker, o arquivo [`docker-compose.yml`](../docker-compose.yml) sobe `postgres`, `migrate`, `api` e `worker` sem publicar portas na internet (`expose:` apenas na rede interna Docker).
 
 ### Exemplo mínimo com Caddy no host (TLS automático Let's Encrypt)
 

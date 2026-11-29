@@ -89,7 +89,7 @@ O que cada um faz, em uma linha:
 
 - `POSTGRES_SHARED_BUFFERS` e `POSTGRES_EFFECTIVE_CACHE_SIZE`: defaults `1GB`/`3GB` no compose (valem de 2 GB de RAM para cima). Na VPS de 8 GB do repo, defina `2GB`/`6GB` no `.env`.
 - `work_mem` e `maintenance_work_mem` estão fixos no valor da faixa de 4 GB (`16MB`/`256MB`) — suba-os no `command:` se a sua faixa for maior.
-- `max_connections` fica no default (100): o pgbouncer existe justamente para não precisar subir esse teto, e a API sem pooler ainda pode abrir `DB_POOL_SIZE` + `DB_MAX_OVERFLOW` = 30 conexões por processo.
+- `max_connections` fica no default (100): em 1 réplica, a API abre até `DB_POOL_SIZE` + `DB_MAX_OVERFLOW` = 30 conexões; ao escalar múltiplas réplicas, um pooler externo (`DATABASE_URL_POOLER`) evita precisar subir esse teto.
 
 **Não use `ALTER SYSTEM`** para isso: o valor fica preso no `postgresql.auto.conf` dentro do volume `pgdata`, fora do Git, e some/diverge quando o volume é recriado ou o banco é restaurado em outro host. `command:` é a fonte de verdade versionada.
 
@@ -101,7 +101,7 @@ O que cada um faz, em uma linha:
 
 **Quando ligar**: quando a soma das conexões do app chega perto de `max_connections`. Cada processo do uvicorn pode abrir até `pool_size + max_overflow` (hoje **10 + 20 = 30**), mas a conta de trabalho com o pool parcialmente quente é da ordem de **~15 por processo**. Com **4 workers** de uvicorn + o worker do Procrastinate, isso dá **~75 conexões** contra um `max_connections=100` — e **8 workers estoura**. Além disso, cada worker novo multiplica o pool: o número de conexões cresce com workers × (pool + overflow), não com a carga.
 
-Knobs (o outro agente implementa no compose; estes são os valores de referência):
+Knobs de referência ao provisionar um PgBouncer dedicado (ou validar um pooler gerenciado):
 
 | Knob | Valor | Por quê |
 |---|---|---|

@@ -24,7 +24,7 @@ project (managed provider or a custom image — see `docs/postgres.md`, "Extens�
 `gen_random_uuid()` (built-in desde o PG13), então `uuid-ossp` não entra na baseline (AD-033).
 
 **Consequences**:
-- One connection pool (opcionalmente atrás de um pgbouncer, AD-037), one backup, one set of credentials.
+- One connection pool (opcionalmente atrás de um pooler externo via `DATABASE_URL_POOLER`, AD-037), one backup, one set of credentials.
 - Fila (Procrastinate) no próprio Postgres: jobs são reivindicados com
   `SELECT … FOR UPDATE SKIP LOCKED`, ACID com o resto do app.
 - Sessions are server-side rows (`sessions.token_hash` + `sha256(token)` in cookie) — instant
@@ -678,8 +678,7 @@ truncado passava — e **não existia** `restore.sh` nem teste de restauração.
 - **Boot**: o entrypoint ganha o papel `migrate` (one-shot); api e worker passam a
   depender de `service_completed_successfully` — sem corrida de migrations. A
   espera do Postgres usa `pg_isready` (fallback TCP) e **termina com exit 1** ao
-  estourar. A API também depende do `pgbouncer` saudável (AD-037), mesmo quando
-  `DATABASE_URL_POOLER` está vazio. `API_INTERNAL_PORT` é a porta interna do
+  estourar. `API_INTERNAL_PORT` é a porta interna do
   container; `API_PORT` é a porta publicada no host. O worker ganhou retry com
   backoff na abertura do app (`tenacity`, que já era dependência e não era usado).
 - **Backup com prova**: `pg_restore --list` valida o dump (não só o tamanho),
@@ -1331,7 +1330,7 @@ AD-032 (proxy confiável) continuam vigentes; esta ADR as conecta ao caminho de 
 - O throttle de borda (ex.: Cloudflare) é complementar; o **rate limit da aplicação** (AD-009/AD-031) é o principal.
 
 **Consequences**:
-- `postgres`, `pgbouncer`, `migrate`, `api` e `worker` **sem `profiles:`** no compose base para
+- `postgres`, `migrate`, `api` e `worker` **sem `profiles:`** no compose base para
   que `docker compose up -d` suba o stack padrão sem flags extras.
 - `api` e `postgres` **não publicam porta no host** no `docker-compose.yml`: as portas de dev local
   (`127.0.0.1:${API_PORT:-8000}:8000`, `127.0.0.1:${POSTGRES_PORT:-5432}:5432`) vêm do
@@ -1369,54 +1368,40 @@ AD-032 (proxy confiável) continuam vigentes; esta ADR as conecta ao caminho de 
 
 ---
 
-## AD-037 · Pooler de conexão (pgbouncer) só para a API
+## AD-037 · Suporte a pooler externo em transaction mode só para a API
 
 **Status**: current.
 
 **Context**: cada request da API abre uma session no pool do SQLAlchemy, mas o
-Postgres impõe um teto de conexões e cada conexão custa memória. Sob concorrência
-HTTP, o pool da aplicação sozinho não evita que picos multipliquem conexões por
-processo/container. Um pooler na frente do Postgres multiplexa clientes em poucas
-conexões de servidor. A escolha precisa conviver com as restrições do
-Procrastinate (conexão persistente + `LISTEN/NOTIFY` + `FOR UPDATE SKIP LOCKED`) e
-do Alembic (DDL), que **não** funcionam em `pool_mode=transaction`.
+Postgres impõe um teto de conexões e cada conexão custa memória. Em produção com
+Postgres gerenciado (ex.: Guará Cloud, Neon, Supabase, RDS Proxy) o provedor já
+oferece pooler; em VPS única com 1 réplica da API, o pool do SQLAlchemy (até
+`DB_POOL_SIZE + DB_MAX_OVERFLOW = 30` conexões) cabe com folga em
+`max_connections=100`. Ao escalar múltiplas réplicas self-hosted, um pooler
+(`pgbouncer`) na frente do Postgres multiplexa clientes em poucas conexões de
+servidor. A escolha precisa conviver com as restrições do Procrastinate (conexão
+persistente + `LISTEN/NOTIFY` + `FOR UPDATE SKIP LOCKED`) e do Alembic (DDL), que
+**não** funcionam em `pool_mode=transaction`.
 
 **Decision**:
-- O serviço `pgbouncer` entra no compose **sem `profiles:`** para estar sempre disponível
-  no boot padrão, depois do `postgres` e antes do `migrate`, com `restart: unless-stopped` e
-  `depends_on: postgres` saudável. Fica **sempre no ar**, mas **sem efeito** enquanto
-  `DATABASE_URL_POOLER` não for definido: sem a env a API fala direto no Postgres (o comportamento anterior).
-- **Só a API usa o pooler.** `migrate` (Alembic, DDL) e `worker` (Procrastinate)
-  continuam com o DSN direto `POSTGRES_*`/`DATABASE_URL`. A API também abre o
-  Procrastinate (`defer_async` em `app/main.py`), e por isso o `POSTGRES_HOST`
-  dela continua `postgres`: a `database_url_procrastinate` deriva de `POSTGRES_*`.
-- A imagem é **`edoburu/pgbouncer:v1.26.1-p0`** (pinada; nunca `latest`). O
-  upstream precisa ser **>= 1.26.1** por causa do **CVE-2026-107350** (bypass de
-  autenticação SCRAM em <= 1.25.x). `bitnami/pgbouncer` está descontinuada e não é
-  usada. A imagem gera `pgbouncer.ini`/`userlist.txt` no boot a partir das envs
-  `DB_*`, `LISTEN_PORT`, `AUTH_TYPE`, `POOL_MODE` etc.
-- Porta interna **6432** (`LISTEN_PORT`), não publicada no host; o console admin
-  (`ADMIN_USERS`) não é exposto. Credenciais são as mesmas do Postgres (`DB_USER`,
-  `DB_PASSWORD`, `DB_HOST=postgres`, `DB_NAME`): o `auth_file` aceita a senha em
-  texto e o pgbouncer faz o SCRAM com o servidor. Nenhum segredo novo.
-- Knobs para 4 vCPU/8 GB: `pool_mode=transaction`, `max_client_conn=1000`,
-  `default_pool_size=25`, `min_pool_size=2`, `reserve_pool_size=5`,
-  `reserve_pool_timeout=5`, `max_db_connections=50` (folga para worker/migrate
-  diretos), `query_wait_timeout=60`, `ignore_startup_parameters=extra_float_digits`,
-  `auth_type=scram-sha-256` e `max_prepared_statements=200` **explícito** — é o que
-  faz o asyncpg funcionar em transaction mode; não dependa do default da imagem.
-- O DSN separado é `Settings.database_url_pooler` (env `DATABASE_URL_POOLER`) e a
-  propriedade `Settings.database_url_api` devolve o pooler quando setado, senão o
-  DSN direto. O engine da API usa `database_url_api`; `migrations/env.py` e
-  `jobs/app.py` continuam em `database_url_async`/`database_url_procrastinate`.
-- **TLS**: `apply_sslmode` só atua na DSN **direta**. Aplicar `DB_SSLMODE=require`
-  ao DSN do pooler faria o asyncpg abrir TLS contra um pgbouncer local sem
-  certificado e falhar no boot. Se o operador colocar `sslmode` no próprio
-  `DATABASE_URL_POOLER`, ele é respeitado (o DSN é dele) — não é injetado.
-- O CI prova os dois caminhos: readiness/migration/worker no caminho direto e
-  `psql -h pgbouncer -p 6432` (rodando no container `postgres`) no caminho do pooler,
-  além de `pgbouncer` em `docker compose ps --services --filter status=running`. A
-  imagem do pgbouncer também entra no scan do Trivy.
+- **O `docker-compose.yml` não embute um container `pgbouncer`**: evita custo
+  operacional, dependência extra no boot e manutenção de CVEs de uma imagem
+  intermediária ociosa em stacks de nó único ou com banco gerenciado.
+- **Suporte nativo via `DATABASE_URL_POOLER` só para a API.** `Settings.database_url_pooler`
+  (env `DATABASE_URL_POOLER`, vazio por default) e `Settings.database_url_api`
+  permitem apontar a API para um pooler externo (gerenciado ou PgBouncer dedicado
+  em VPS) sem alterar código.
+- **`migrate` (Alembic, DDL) e `worker` (Procrastinate) sempre usam o DSN direto**
+  (`POSTGRES_*`/`DATABASE_URL`). A API também abre o Procrastinate (`defer_async`
+  em `app/main.py`) via `database_url_procrastinate`, derivada do DSN direto.
+- **TLS**: `apply_sslmode` / `split_asyncpg_dsn_and_ssl` atuam apenas na DSN **direta**.
+  `DB_SSLMODE` nunca é injetado em `DATABASE_URL_POOLER`: um PgBouncer local sem
+  certificado falharia no boot se recebesse TLS forçado, enquanto um pooler
+  gerenciado com TLS deve trazer `?sslmode=require` no próprio `DATABASE_URL_POOLER`.
+- Ao provisionar um PgBouncer dedicado em VPS, use PgBouncer **>= 1.26.1**
+  (por causa do CVE-2026-107350 em <= 1.25.x) com os knobs de referência de
+  `docs/tuning.md` (`pool_mode=transaction`, `auth_type=scram-sha-256`,
+  `max_prepared_statements=200` explícito para o `asyncpg`).
 
 **Incompatibilidades do `pool_mode=transaction`** (o motivo do bypass):
 - `LISTEN`/`NOTIFY` dependem da conexão de sessão: a notificação nunca chega ao
@@ -1424,7 +1409,8 @@ do Alembic (DDL), que **não** funcionam em `pool_mode=transaction`.
   worker ficar direto.
 - Estado de sessão (`SET`, `search_path`, `application_name`, parâmetros de sessão)
   vaza ou se perde entre transações; advisory locks de escopo de sessão e `WITH
-  HOLD` cursors também não sobrevivem. Use só o que for transacional.
+  HOLD` cursors também não sobrevivem. Use só o que for transacional (ex.: `SET LOCAL`
+  em `set_audit_actor`).
 - Prepared statements: o suporte a named prepared statements existe desde o
   pgbouncer 1.24 e é habilitado por `max_prepared_statements`; com ele explícito o
   asyncpg funciona. Sem ele (ou com pgbouncer antigo) o asyncpg falha em transaction
@@ -1433,16 +1419,12 @@ do Alembic (DDL), que **não** funcionam em `pool_mode=transaction`.
   contrato de migration aplicada no banco real.
 
 **Consequences**:
-- A API ganha um hop a mais; worker e migrate seguem diretos e continuam
-  consumindo conexões do Postgres (o `max_db_connections=50` deixa folga).
-- Sem `DATABASE_URL_POOLER`, nada muda no runtime, mas a API passa a depender do
-  healthcheck do `pgbouncer` para subir quando sobe via `docker-compose.yml`.
-- Dois caminhos de conexão para diagnosticar: `just psql` (admin/sessão, direto) e
-  `just psql-pooler` (rota da aplicação). `test-restore` e migrations permanecem
-  diretos.
-- O pgbouncer local não usa TLS upstream (Postgres do compose); num Postgres
-  gerenciado o pooler precisa de `SERVER_TLS_SSLMODE`/CA, não de `DB_SSLMODE` no
-  DSN do cliente.
+- Stack Docker mais enxuta (`postgres`, `migrate`, `api`, `worker`), sem serviço
+  ocioso nem acoplamento de boot da API com container de pooler.
+- Com Postgres gerenciado (ex.: Guará Cloud) ou PgBouncer externo, basta preencher
+  `DATABASE_URL_POOLER` na API mantendo `DATABASE_URL` direto para `migrate` e `worker`.
+- Quando há pooler externo em frente ao Postgres, lembre de ajustar `DB_POOL_SIZE` /
+  `DB_MAX_OVERFLOW` conforme `docs/tuning.md` e emitir `RECONNECT` no PgBouncer após DDL.
 
 ---
 

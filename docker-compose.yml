@@ -1,7 +1,7 @@
 # =============================================================================
 # Stack base (desenvolvimento local, CI e deploy via Docker Compose).
 # Perfis:
-#   - default: postgres + pgbouncer + migrate + api + worker (a stack inteira)
+#   - default: postgres + migrate + api + worker (a stack inteira)
 #   - dev:     mailpit (SMTP de captura + web UI), só quando pedido
 # Serviços core SEM profile para `docker compose up -d` subir tudo sem flags.
 #
@@ -47,9 +47,9 @@ services:
       - work_mem=16MB
       - -c
       - maintenance_work_mem=256MB
-      # max_connections fica no default (100): o pgbouncer existe justamente
-      # para não precisar subir esse teto (e a API sem pooler ainda pode abrir
-      # DB_POOL_SIZE + DB_MAX_OVERFLOW = 30 conexões).
+      # max_connections fica no default (100): o pool da API (DB_POOL_SIZE +
+      # DB_MAX_OVERFLOW = 30 conexões) cabe com folga em 1 réplica; ao escalar
+      # múltiplas réplicas, use um pooler externo via DATABASE_URL_POOLER (AD-037).
       - -c
       - max_wal_size=4GB
       - -c
@@ -83,60 +83,15 @@ services:
       # conta como retry (o healthcheck não estoura no 1º deploy).
       start_period: 60s
 
-  # ---- pgbouncer: pooler de conexao da API (AD-037) -----------------------
-  # Sem `profiles:` para ficar disponível no boot padrão, mas só tem efeito
-  # quando a API recebe DATABASE_URL_POOLER; sem ela, a API fala direto no Postgres.
-  # Somente a API usa o pooler: worker (LISTEN/NOTIFY) e migrate (DDL) precisam
-  # de conexao direta e persistente.
-  pgbouncer:
-    image: edoburu/pgbouncer:v1.26.1-p0
-    restart: unless-stopped
-    # Sem porta publicada no host: a API fala pela rede Docker e o console
-    # admin nao sai do container.
-    environment:
-      # Mesmas credenciais do Postgres: o auth_file aceita senha em texto e o
-      # proprio pgbouncer faz o SCRAM na conexao com o servidor.
-      DB_USER: ${POSTGRES_USER:-app}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-app}
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: ${POSTGRES_DB:-app}
-      # Porta interna do pgbouncer (a default da imagem, 5432, colidiria
-      # conceitualmente com o Postgres).
-      LISTEN_PORT: 6432
-      AUTH_TYPE: scram-sha-256
-      ADMIN_USERS: ${POSTGRES_USER:-app}
-      POOL_MODE: transaction
-      MAX_CLIENT_CONN: 1000
-      DEFAULT_POOL_SIZE: 25
-      MIN_POOL_SIZE: 2
-      RESERVE_POOL_SIZE: 5
-      RESERVE_POOL_TIMEOUT: 5
-      MAX_DB_CONNECTIONS: 50
-      QUERY_WAIT_TIMEOUT: 60
-      IGNORE_STARTUP_PARAMETERS: extra_float_digits
-      # Explicito (nao depender do default da imagem): e o que faz o asyncpg
-      # funcionar em transaction mode.
-      MAX_PREPARED_STATEMENTS: 200
-    depends_on:
-      postgres:
-        condition: service_healthy
-    healthcheck:
-      # `$$` escapa a interpolacao do Compose: as vars sao lidas no container.
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U \"$$DB_USER\" -d \"$$DB_NAME\""]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  # ---- Postgres gerenciado (Neon/RDS/Cloud SQL) ---------------------------
+  # ---- Postgres gerenciado (Guará Cloud/Neon/RDS/Cloud SQL) ---------------
   # Para trocar por um Postgres externo, edite este arquivo:
-  #   1. remova os serviços `postgres` e `pgbouncer` (as linhas acima);
-  #   2. remova `depends_on: postgres`/`pgbouncer` (`condition: service_healthy`)
-  #      de `migrate`, `api` e `worker`, e `DATABASE_URL_POOLER` do `api`;
+  #   1. remova o serviço `postgres` acima;
+  #   2. remova `depends_on: postgres` (`condition: service_healthy`) de
+  #      `migrate`, `api` e `worker`;
   #   3. remova `POSTGRES_HOST: postgres` do `environment:` dos três (ele
-  #      vence o `env_file`) e defina `DATABASE_URL` + `DB_SSLMODE=require`.
-  # Se quiser manter um pooler com Postgres gerenciado, aponte `DB_HOST` do
-  # pgbouncer para o host externo (e use TLS upstream via `SERVER_TLS_SSLMODE`).
+  #      vence o `env_file`), defina `DATABASE_URL` + `DB_SSLMODE=require` e,
+  #      se o provedor oferecer pooler em transaction mode, defina
+  #      `DATABASE_URL_POOLER` só na `api`.
   # Só `citext` é exigida (a migration cria). As extensões contrib de
   # `scripts/postgres-init` (pg_trgm/ltree/pgcrypto/...) já vêm na imagem
   # oficial; `vector` e `pg_cron` não vêm e nada no app as usa hoje.
@@ -200,7 +155,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       SPA_DIST_PATH: /app/apps/web/dist
       # Vazio = DSN direto (POSTGRES_*/DATABASE_URL). Defina no .env para usar
-      # o pooler: postgresql+asyncpg://app:app@pgbouncer:6432/app
+      # um pooler externo (gerenciado ou PgBouncer em transaction mode).
       DATABASE_URL_POOLER: ${DATABASE_URL_POOLER:-}
     expose:
       # Porta interna do container. O proxy reverso (Traefik/Caddy/Nginx/tunnel)
@@ -209,8 +164,6 @@ services:
       - "8000"
     depends_on:
       postgres:
-        condition: service_healthy
-      pgbouncer:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully

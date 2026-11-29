@@ -57,11 +57,12 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 │   ├── auth.md               auth, 2FA e auditoria
 │   ├── backup.md             backup e restore do banco
 │   ├── deploy.md             deploy agnóstico, produção e borda
+│   ├── lgpd.md               PII Vault, auditoria, retenção e Crypto-Shredding
 │   ├── operacoes.md          observability (LGTM + Rustrak), email e CI
 │   ├── postgres.md           tabelas, extensões e filas
 │   └── tuning.md             dimensionamento e knobs por RAM
 ├── Dockerfile                multi-stage (Node build + Python runtime)
-├── docker-compose.yml        postgres + pgbouncer + migrate + api + worker (dev: mailpit)
+├── docker-compose.yml        postgres + migrate + api + worker (dev: mailpit)
 ├── docker-compose.override.yml  só dev local: publica 127.0.0.1:8000 e :5432
 ├── justfile                  atalhos de DX
 ├── .env.example              template de variáveis

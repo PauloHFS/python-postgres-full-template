@@ -133,5 +133,5 @@ O comando remove linhas expiradas de `kv_cache`, `sessions`, `auth_tokens`, `rat
   - `backend-integration`: suíte real contra `postgres:18-alpine` subido por **testcontainers** (`pytest -m integration`, sem service container; `CI=true` faz a falta de Docker falhar o job) + `alembic check`
   - `frontend`: drift check do `.node-version`, `tsc --noEmit`, `biome check --error-on-warnings`, `vitest run`, `vite build`, `npm audit`
   - `e2e`: Playwright em modo mockado
-  - `sast`, `dependency-audit`, `docker` (build, boot real de `migrate` + `api` + `worker` + `pgbouncer`, scan Trivy) e `restore-test`
+  - `sast`, `dependency-audit`, `docker` (build, boot real de `migrate` + `api` + `worker`, scan Trivy) e `restore-test`
 - **Deploy (`.github/workflows/deploy.yml`)**: build multi-arch/OCI no GHCR + SBOM SPDX + assinatura Cosign OIDC em tags `v*` ou `workflow_dispatch`.
