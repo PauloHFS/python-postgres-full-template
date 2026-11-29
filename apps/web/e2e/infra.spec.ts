@@ -104,6 +104,7 @@ test('R3 — rate limit real: 4º register do mesmo e-mail responde 429', async 
   const email = uniqueEmail('e2e-rate')
   const statuses: number[] = []
   const retryAfter: (string | undefined)[] = []
+  let createdUserId: string | undefined
 
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const res = await request.post('/api/v1/auth/register', {
@@ -111,16 +112,22 @@ test('R3 — rate limit real: 4º register do mesmo e-mail responde 429', async 
     })
     statuses.push(res.status())
     retryAfter.push(res.headers()['retry-after'])
+    if (res.status() === 201) {
+      createdUserId = ((await res.json()) as { id: string }).id
+    }
   }
 
   expect(statuses).toEqual([201, 409, 409, 429])
   expect(retryAfter[3]).toBe('3600')
 
-  // Limpeza: o usuário criado na 1ª tentativa e o contador por conta.
-  await execInPostgres(`DELETE FROM users WHERE email = ${sqlLiteral(email)}`)
-  await execInPostgres(
-    `DELETE FROM rate_limits WHERE key = ${sqlLiteral(`acct:register:${email}`)}`,
-  )
+  // Limpeza: apaga PII do usuário criado na 1ª tentativa via admin e limpa buckets por conta.
+  if (createdUserId) {
+    const admin = await loginViaApiContainer(ADMIN_EMAIL, ADMIN_PASSWORD)
+    await request.delete(`/api/v1/users/${createdUserId}`, {
+      headers: cookieHeader(admin.cookieName, admin.token),
+    })
+  }
+  await execInPostgres("DELETE FROM rate_limits WHERE key LIKE 'acct:register:%'")
 })
 
 test('R4 — sessão expirada responde 401 (com controle 200 e logout revogando)', async ({
@@ -134,6 +141,7 @@ test('R4 — sessão expirada responde 401 (com controle 200 e logout revogando)
     data: { email, password: PASSWORD, full_name: 'E2E Expired' },
   })
   expect(reg.status()).toBe(201)
+  const userId = ((await reg.json()) as { id: string }).id
 
   // Login no container (bucket do host intocado).
   await resetLoginBuckets()
@@ -141,8 +149,7 @@ test('R4 — sessão expirada responde 401 (com controle 200 e logout revogando)
 
   // Expira APENAS as sessões deste usuário novo — nunca um UPDATE global.
   await execInPostgres(
-    "UPDATE sessions SET expires_at = now() - interval '1 minute' " +
-      `WHERE user_id = (SELECT id FROM users WHERE email = ${sqlLiteral(email)})`,
+    `UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE user_id = ${sqlLiteral(userId)}`,
   )
 
   const meExpired = await request.get('/api/v1/auth/me', {
@@ -171,10 +178,11 @@ test('R4 — sessão expirada responde 401 (com controle 200 e logout revogando)
   })
   expect(replay.status()).toBe(401)
 
-  // Limpeza: o usuário (sessions têm ON DELETE CASCADE) e os buckets da conta.
-  await execInPostgres(`DELETE FROM users WHERE email = ${sqlLiteral(email)}`)
-  await execInPostgres(
-    `DELETE FROM rate_limits WHERE key IN (${sqlLiteral(`acct:register:${email}`)}, ` +
-      `${sqlLiteral(`acct:login:${email}`)})`,
-  )
+  // Limpeza: apaga PII do usuário via admin e limpa os buckets por conta (hasheados via HMAC).
+  const admin = await loginViaApiContainer(ADMIN_EMAIL, ADMIN_PASSWORD)
+  await request.delete(`/api/v1/users/${userId}`, {
+    headers: cookieHeader(admin.cookieName, admin.token),
+  })
+  await resetLoginBuckets()
+  await execInPostgres("DELETE FROM rate_limits WHERE key LIKE 'acct:register:%'")
 })

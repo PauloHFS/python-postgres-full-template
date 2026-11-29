@@ -27,6 +27,7 @@ dependencies = [
     # --- Auth / segurança ---
     # bcrypt 5.x rejeita senha >72 bytes com ValueError; truncamos antes.
     "bcrypt==5.0.0", # lib direto, sem passlib (incompatível c/ bcrypt>=4.1)
+    "cryptography==50.0.2", # AES-GCM, HKDF, HMAC, Fernet (já transitiva de webauthn)
     # itsdangerous removido: a sessão é token opaco, não cookie assinado.
     # --- Email SMTP (Mailpit dev, Resend/SES/Postmark/Mailgun/Brevo prod) ---
     "aiosmtplib==5.1.3",

@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.security import hash_session_token, verify_password_async
-from app.db.models.user import User
 from app.db.session import get_db
 from app.permissions import Actor, OrgRole, actor_from_user
 
@@ -27,19 +26,21 @@ _SESSION_LOOKUP_SQL = """
            s.reauth_at,
            m.role      AS org_role,
            u.id        AS user_id,
-           u.email,
-           u.password_hash,
-           u.full_name,
+           u.status,
            u.is_active,
            u.is_superuser,
            u.email_verified_at,
            u.totp_enabled,
-           u.totp_secret_enc,
            u.totp_confirmed_at,
            u.created_at,
-           u.updated_at
+           u.updated_at,
+           p.email,
+           p.password_hash,
+           p.full_name,
+           p.totp_secret_enc
       FROM sessions s
       JOIN users u ON u.id = s.user_id
+      JOIN user_pii p ON p.user_id = u.id
  LEFT JOIN memberships m
         ON m.org_id = s.active_org_id
        AND m.user_id = u.id
@@ -55,10 +56,29 @@ _TOUCH_SESSION_SQL = """
 
 
 @dataclass(slots=True)
+class AuthenticatedUser:
+    """Visão autenticada que combina identidade técnica (`users`) e PII (`user_pii`)."""
+
+    id: UUID
+    email: str
+    password_hash: str
+    full_name: str | None
+    status: str
+    is_active: bool
+    is_superuser: bool
+    email_verified_at: datetime | None
+    totp_enabled: bool
+    totp_secret_enc: bytes | None
+    totp_confirmed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(slots=True)
 class SessionContext:
     """Contexto completo da sessão autenticada."""
 
-    user: User
+    user: AuthenticatedUser
     session_id: UUID
     token_hash: str
     reauth_at: datetime | None
@@ -67,7 +87,7 @@ class SessionContext:
 
 
 async def get_session_context(request: Request, session: DB) -> SessionContext:
-    """Resolve sessão, usuário e org ativa em uma única query com throttle de `last_seen`."""
+    """Resolve sessão, usuário, PII Vault e org ativa numa única query."""
     token = request.cookies.get(settings.effective_session_cookie_name)
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="not authenticated")
@@ -80,7 +100,7 @@ async def get_session_context(request: Request, session: DB) -> SessionContext:
     now = datetime.now(UTC)
     if row["expires_at"] < now:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="expired session")
-    if not row["is_active"]:
+    if row["status"] != "active" or not row["is_active"]:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="user inactive")
 
     touch_interval = settings.session_touch_interval_s
@@ -101,11 +121,12 @@ async def get_session_context(request: Request, session: DB) -> SessionContext:
         )
         await session.commit()
 
-    user = User(
+    user = AuthenticatedUser(
         id=row["user_id"],
-        email=row["email"],
+        email=str(row["email"]),
         password_hash=row["password_hash"],
         full_name=row["full_name"],
+        status=row["status"],
         is_active=row["is_active"],
         is_superuser=row["is_superuser"],
         email_verified_at=row["email_verified_at"],
@@ -131,12 +152,12 @@ async def get_session_context(request: Request, session: DB) -> SessionContext:
 CurrentSession = Annotated[SessionContext, Depends(get_session_context)]
 
 
-def get_current_user(ctx: CurrentSession) -> User:
+def get_current_user(ctx: CurrentSession) -> AuthenticatedUser:
     """Usuário autenticado derivado do contexto de sessão."""
     return ctx.user
 
 
-CurrentUser = Annotated[User, Depends(get_current_user)]
+CurrentUser = Annotated[AuthenticatedUser, Depends(get_current_user)]
 
 
 def get_actor(ctx: CurrentSession) -> Actor:

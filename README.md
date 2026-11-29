@@ -9,12 +9,13 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 - **2FA** opcional: TOTP (Google Authenticator) + passkey (WebAuthn/Touch ID)
 - **Rate limit** por IP e por conta em `/auth/login` e `/auth/register`, com limites próprios nos endpoints de 2FA (Postgres, sem Redis)
 - **Cache, filas, sessões, rate limit** — tudo em Postgres (sem Redis)
-- **Limpeza automática** via `pg_cron` opcional (kv_cache, rate_limits, job_rate_limits, dead_letters, recovery codes, sessions)
+- **Limpeza automática** via worker Procrastinate (`retention.cleanup` + CLI `cleanup` em fonte única `app/core/retention.py`)
 - **Email transacional** SMTP (Mailpit em dev, Resend/SES/Postmark/Mailgun/Brevo em prod)
-- **Observability** vendor-agnostic via OTLP (Grafana stack self-hosted) + Sentry opcional
+- **Observability** vendor-agnostic via OTLP (Grafana stack self-hosted) + Sentry opcional (com redação de PII)
+- **LGPD por design** (PII Vault `users` × `user_pii`, `erasure_logs`, `audit_logs` append-only, exportação Art. 18 e HKDF/AES-GCM)
 - **E2E** com Playwright (smoke + jornada crítica)
 - **CI + entrega** (backend lint/type/test, frontend lint/type/build, SAST, auditorias, E2E mock, SBOM/assinatura no deploy)
-- **Banco único** PostgreSQL 18 (`postgres:18-alpine`): `citext` é a única extensão exigida pelo schema (criada pela migration); as contrib (`pg_trgm`, `unaccent`, `ltree`, `btree_gist`, `pgcrypto`) vêm na imagem oficial, e extras como PostGIS/pgvector/pg_cron são **opt-in por projeto** (provider ou imagem própria)
+- **Banco único** PostgreSQL 18 (`postgres:18-alpine`): `citext` é a única extensão exigida pelo schema (criada pela migration); as contrib (`pg_trgm`, `unaccent`, `ltree`, `btree_gist`, `pgcrypto`) vêm na imagem oficial, e extras como PostGIS/pgvector são **opt-in por projeto** (provider ou imagem própria)
 - **Backup** automatizado para Cloudflare R2 (via `rclone`), com dump `0600`, cifra opcional e retenção local
 
 > Filosofia: **Postgres-only**. Cache, filas, sessões e rate limit — tudo no mesmo banco. Geo e vetores são possíveis com extensão opt-in, mas não são o default. Menos infra, menos ops, transações ACID cobrindo o app inteiro.
@@ -144,7 +145,8 @@ Este README é o índice e o caminho feliz. Os guias de fundo vivem em `docs/`:
 | [docs/deploy.md](docs/deploy.md) | Deploy agnóstico de plataforma (PaaS como Guará Cloud, VPS/Compose com Caddy/Nginx/Traefik, Kubernetes), env vars de produção, Postgres gerenciado e TLS na borda |
 | [docs/backup.md](docs/backup.md) | Dump lógico (`scripts/backup.sh`), cifragem, retenção, **modo container** e prova de restauração (`just test-restore`) |
 | [docs/postgres.md](docs/postgres.md) | Como cada necessidade vira uma tabela, extensões opt-in, upgrade do Postgres e filas no Postgres (Procrastinate) |
-| [docs/auth.md](docs/auth.md) | Sessão `__Host-`, gestão de sessões, verificação de e-mail, step-up reauth, 2FA (TOTP + passkey), ABAC multi-tenant e auditoria opt-in |
+| [docs/auth.md](docs/auth.md) | Sessão `__Host-`, gestão de sessões, verificação de e-mail, step-up reauth, 2FA (TOTP + passkey), ABAC multi-tenant e auditoria |
+| [docs/lgpd.md](docs/lgpd.md) | LGPD por design: PII Vault (`users` × `user_pii`), retenção no Procrastinate, auditoria `audit_logs`, portabilidade, tombstones, NF-e e guia futuro do Nível 3 (Crypto-Shredding) |
 | [docs/operacoes.md](docs/operacoes.md) | Observability (**LGTM Stack** — Alloy, Loki, Grafana, Tempo, Mimir/Prometheus — + **Rustrak** + Blackbox Exporter), SMTP, CLI/DLQ e CI |
 | [docs/architecture.md](docs/architecture.md) | As ADRs: Postgres-only, Procrastinate, bcrypt, OpenAPI, SPA mesma origem, Core vs ORM, hardening de produção, supply chain… |
 | [docs/tuning.md](docs/tuning.md) | Dimensionamento por faixa de VPS (quando a VPS padrão de 4 vCPU/8 GB começa a apertar, o primeiro gargalo é conexão/pool do banco, não a API), knobs do Postgres por RAM, pgbouncer, uvicorn/bcrypt e a tabela de medição |

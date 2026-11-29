@@ -17,7 +17,7 @@ Em produção recomenda-se separar o ciclo de vida em **4 peças**:
 
 | Componente | Comando / Artefato | Banco | Observações |
 |---|---|---|---|
-| **PostgreSQL 18** | Serviço gerenciado (RDS, Neon, Supabase, Cloud SQL, Guará Postgres) ou container dedicado | — | Extensão `citext` obrigatória; `pg_cron` opcional |
+| **PostgreSQL 18** | Serviço gerenciado (RDS, Neon, Supabase, Cloud SQL, Guará Postgres) ou container dedicado | — | Extensão `citext` obrigatória |
 | **Migrate (job one-shot)** | `/app/scripts/entrypoint.sh migrate` | `DATABASE_URL` direto (nunca pooler) | Roda `alembic upgrade head` antes de subir novas réplicas |
 | **API (web)** | `/app/scripts/entrypoint.sh api` (porta `8000`) | `DATABASE_URL` ou `DATABASE_URL_POOLER` | Stateless; escala horizontalmente sem sticky session |
 | **Worker** | `/app/scripts/entrypoint.sh worker` | `DATABASE_URL` direto (nunca pooler) | Usa `LISTEN/NOTIFY` do Postgres; escalável via concorrência/réplicas |
@@ -90,7 +90,7 @@ REQUIRE_EMAIL_VERIFICATION=false
 
 1. **Provisione o PostgreSQL 18**:
    - Garanta a extensão `citext` habilitada (`CREATE EXTENSION IF NOT EXISTS citext;` na primeira inicialização se o provedor não permitir criação automática na migration).
-   - `pg_cron` é opcional: caso o provedor gerenciado não ofereça, agende `python -m app.cli cleanup` uma vez ao dia via Cron Job da plataforma para expirar `rate_limits`, `job_rate_limits`, `auth_tokens`, `sessions` e `procrastinate_jobs` antigos.
+   - A retenção de tabelas efêmeras (`rate_limits`, `job_rate_limits`, `auth_tokens`, `sessions`, `dead_letters` e `procrastinate_jobs`) roda automaticamente no worker via task periódica `retention.cleanup` (e manualmente com `python -m app.cli cleanup`). Ver [docs/lgpd.md](lgpd.md).
 2. **Construa ou consuma a imagem**:
    - Use o [Dockerfile](../Dockerfile) da raiz ou consuma a imagem assinada publicada no GHCR pelo workflow [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml).
    - Para ativar o Sentry/Rustrak no frontend React, passe o build-arg no build da imagem:

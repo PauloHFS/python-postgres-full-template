@@ -19,18 +19,22 @@ import secrets
 import string
 import sys
 from collections.abc import Callable, Coroutine
+from pathlib import Path
 from typing import Any, cast
+from uuid import UUID
 
-from sqlalchemy import CursorResult, text
+from sqlalchemy import text
 
 from app.core.logging import get_logger
+from app.core.retention import run_retention_cleanup
 from app.core.security import hash_password
-from app.db.session import SessionLocal
+from app.db import session as db_session
 from app.jobs.app import app as procrastinate_app
 from app.jobs.app import defer_job
 from app.jobs.tasks.email import send_email
 from app.main import app as fastapi_app
 from app.services.orgs import create_personal_org, first_org_for_user
+from app.services.users import erase_user_data
 
 log = get_logger("cli")
 
@@ -54,11 +58,15 @@ def gen_password(length: int = 16) -> str:
 async def _seed() -> None:
     """Cria admin se ainda não existe. Imprime credenciais na 1ª vez."""
     email = _DEFAULT_SEED_EMAIL
-    async with SessionLocal() as session, session.begin():
+    async with db_session.SessionLocal() as session, session.begin():
         existing = (
             (
                 await session.execute(
-                    text("SELECT id FROM users WHERE email = :e"),
+                    text(
+                        "SELECT u.id FROM users u "
+                        "JOIN user_pii p ON p.user_id = u.id "
+                        "WHERE p.email = :e"
+                    ),
                     {"e": email},
                 )
             )
@@ -75,31 +83,40 @@ async def _seed() -> None:
                 await session.execute(
                     text(
                         """
-                        INSERT INTO users (email, password_hash, full_name, is_superuser, email_verified_at)
-                        VALUES (:e, :ph, :n, TRUE, now())
-                        RETURNING id, email, created_at
+                        INSERT INTO users (is_superuser, email_verified_at)
+                        VALUES (TRUE, now())
+                        RETURNING id, created_at
                         """
-                    ),
-                    {
-                        "e": email,
-                        "ph": hash_password(password),
-                        "n": _DEFAULT_SEED_NAME,
-                    },
+                    )
                 )
             )
             .mappings()
             .first()
         )
-        if row is not None and await first_org_for_user(session, row["id"]) is None:
+        if row is None:
+            raise RuntimeError("INSERT de admin não retornou linha")
+        await session.execute(
+            text(
+                """
+                INSERT INTO user_pii (user_id, email, password_hash, full_name)
+                VALUES (:uid, :e, :ph, :n)
+                """
+            ),
+            {
+                "uid": row["id"],
+                "e": email,
+                "ph": hash_password(password),
+                "n": _DEFAULT_SEED_NAME,
+            },
+        )
+        if await first_org_for_user(session, row["id"]) is None:
             await create_personal_org(
                 session,
                 user_id=row["id"],
-                email=str(row["email"]),
+                email=email,
                 full_name=_DEFAULT_SEED_NAME,
             )
-    if row is None:
-        raise RuntimeError("INSERT de admin não retornou linha")
-    print(f"admin criado: id={row['id']} email={row['email']}")
+    print(f"admin criado: id={row['id']} email={email}")
     print(f"senha (guarde, não será mostrada de novo): {password}")
 
 
@@ -112,39 +129,108 @@ async def _create_user(
     (`users.is_superuser OR EXCLUDED.is_superuser`).
     """
     ph = hash_password(password)
-    async with SessionLocal() as session:
+    async with db_session.SessionLocal() as session:
         async with session.begin():
-            row = (
+            existing = (
                 (
                     await session.execute(
                         text(
-                            """
-                            INSERT INTO users (email, password_hash, full_name, is_superuser, email_verified_at)
-                            VALUES (:e, :ph, :n, :su, now())
-                            ON CONFLICT (email) DO UPDATE
-                              SET password_hash = EXCLUDED.password_hash,
-                                  full_name = COALESCE(EXCLUDED.full_name, users.full_name),
-                                  is_superuser = users.is_superuser OR EXCLUDED.is_superuser,
-                                  email_verified_at = COALESCE(users.email_verified_at, now())
-                            RETURNING id, email, full_name, is_superuser
-                            """
+                            "SELECT u.id, u.is_superuser, p.email, p.full_name "
+                            "FROM users u "
+                            "JOIN user_pii p ON p.user_id = u.id "
+                            "WHERE p.email = :e"
                         ),
-                        {"e": email, "ph": ph, "n": full_name, "su": superuser},
+                        {"e": email},
                     )
                 )
                 .mappings()
                 .first()
             )
-            if row is not None and await first_org_for_user(session, row["id"]) is None:
+            if existing is not None:
+                row = (
+                    (
+                        await session.execute(
+                            text(
+                                """
+                                UPDATE users
+                                   SET status = 'active',
+                                       is_active = TRUE,
+                                       is_superuser = is_superuser OR :su,
+                                       email_verified_at = COALESCE(email_verified_at, now())
+                                 WHERE id = :uid
+                                RETURNING id, is_superuser
+                                """
+                            ),
+                            {"uid": existing["id"], "su": superuser},
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                pii_row = (
+                    (
+                        await session.execute(
+                            text(
+                                """
+                                UPDATE user_pii
+                                   SET password_hash = :ph,
+                                       full_name = COALESCE(:n, full_name)
+                                 WHERE user_id = :uid
+                                RETURNING email, full_name
+                                """
+                            ),
+                            {"uid": existing["id"], "ph": ph, "n": full_name},
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+            else:
+                row = (
+                    (
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO users (is_superuser, email_verified_at)
+                                VALUES (:su, now())
+                                RETURNING id, is_superuser
+                                """
+                            ),
+                            {"su": superuser},
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                if row is None:
+                    raise RuntimeError("INSERT de usuário não retornou linha")
+                pii_row = (
+                    (
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO user_pii (user_id, email, password_hash, full_name)
+                                VALUES (:uid, :e, :ph, :n)
+                                RETURNING email, full_name
+                                """
+                            ),
+                            {"uid": row["id"], "e": email, "ph": ph, "n": full_name},
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+
+            if row is None or pii_row is None:
+                raise RuntimeError("upsert de usuário não retornou linha")
+            if await first_org_for_user(session, row["id"]) is None:
                 await create_personal_org(
                     session,
                     user_id=row["id"],
-                    email=str(row["email"]),
-                    full_name=row["full_name"],
+                    email=str(pii_row["email"]),
+                    full_name=pii_row["full_name"],
                 )
-        if row is None:
-            raise RuntimeError("INSERT de usuário não retornou linha")
-        print(f"ok: id={row['id']} email={row['email']} superuser={row['is_superuser']}")
+        print(f"ok: id={row['id']} email={pii_row['email']} superuser={row['is_superuser']}")
 
 
 async def _enqueue_job(kind: str, payload_json: str) -> None:
@@ -164,7 +250,7 @@ async def _enqueue_job(kind: str, payload_json: str) -> None:
 
 
 async def _list_dead_letters(limit: int) -> None:
-    async with SessionLocal() as session:
+    async with db_session.SessionLocal() as session:
         rows = (
             (
                 await session.execute(
@@ -190,7 +276,7 @@ async def _list_dead_letters(limit: int) -> None:
 
 
 async def _retry_dead_letter(dead_letter_id: int) -> None:
-    async with SessionLocal() as session:
+    async with db_session.SessionLocal() as session:
         row = (
             (
                 await session.execute(
@@ -238,7 +324,7 @@ async def _retry_dead_letter(dead_letter_id: int) -> None:
 
 
 async def _discard_dead_letter(dead_letter_id: int) -> None:
-    async with SessionLocal() as session:
+    async with db_session.SessionLocal() as session:
         row = (
             (
                 await session.execute(
@@ -259,7 +345,7 @@ async def _discard_dead_letter(dead_letter_id: int) -> None:
 
 
 async def _db_status() -> None:
-    async with SessionLocal() as session:
+    async with db_session.SessionLocal() as session:
         db_ok = (await session.execute(text("SELECT 1"))).scalar_one() == 1
         row = (
             (
@@ -359,60 +445,106 @@ async def cmd_db_status(_args: list[str]) -> int:
     return 0
 
 
-_CLEANUP_QUERIES: tuple[tuple[str, str], ...] = (
-    (
-        "kv_cache",
-        "DELETE FROM kv_cache WHERE expires_at IS NOT NULL AND expires_at < now() - interval '1 day'",
-    ),
-    (
-        "auth_tokens",
-        "DELETE FROM auth_tokens WHERE expires_at < now() - interval '1 hour'",
-    ),
-    (
-        "rate_limits",
-        "DELETE FROM rate_limits WHERE window_start < now() - interval '1 day'",
-    ),
-    (
-        "job_rate_limits",
-        "DELETE FROM job_rate_limits WHERE window_start < now() - interval '1 day'",
-    ),
-    (
-        "dead_letters",
-        "DELETE FROM dead_letters WHERE status != 'pending' AND created_at < now() - interval '90 days'",
-    ),
-    (
-        "totp_recovery_codes",
-        "DELETE FROM totp_recovery_codes WHERE used_at IS NOT NULL AND used_at < now() - interval '90 days'",
-    ),
-    (
-        "sessions",
-        "DELETE FROM sessions WHERE expires_at < now() - interval '7 days'",
-    ),
-    (
-        "procrastinate_jobs",
-        """
-        DELETE FROM procrastinate_jobs j
-         WHERE j.status IN ('succeeded', 'aborted')
-           AND (j.scheduled_at IS NULL OR j.scheduled_at < now() - interval '30 days')
-           AND NOT EXISTS (
-               SELECT 1
-                 FROM procrastinate_events e
-                WHERE e.job_id = j.id
-                  AND e.at >= now() - interval '30 days'
-           )
-        """,
-    ),
-)
+async def _list_audit_logs(limit: int) -> None:
+    async with db_session.SessionLocal() as session:
+        rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT id, entity_type, entity_id, action, actor_id, org_id, "
+                        "trace_id, metadata, created_at "
+                        "FROM audit_logs ORDER BY id DESC LIMIT :limit"
+                    ),
+                    {"limit": limit},
+                )
+            )
+            .mappings()
+            .all()
+        )
+    if not rows:
+        print("nenhum registro de auditoria")
+        return
+    for row in rows:
+        print(
+            f"#{row['id']} {row['created_at']} action={row['action']} "
+            f"entity={row['entity_type']}:{row['entity_id']} "
+            f"actor={row['actor_id']} org={row['org_id']} "
+            f"trace_id={row['trace_id']} meta={row['metadata']}"
+        )
+
+
+async def export_erasure_tombstones(output_path: Path | None = None) -> list[dict[str, str]]:
+    """Exporta lista de supressão (`erasure_logs`) sem PII para pós-restore."""
+    async with db_session.SessionLocal() as session:
+        rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT user_id, MIN(erased_at) AS erased_at "
+                        "FROM erasure_logs "
+                        "GROUP BY user_id "
+                        "ORDER BY MIN(erased_at) ASC"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+    tombstones = [
+        {"user_id": str(r["user_id"]), "erased_at": r["erased_at"].isoformat()} for r in rows
+    ]
+    payload = json.dumps(tombstones, indent=2)
+    if output_path is not None:
+        output_path.write_text(payload + "\n", encoding="utf-8")
+        print(f"exportados {len(tombstones)} tombstone(s) para {output_path}")
+    else:
+        sys.stdout.write(payload + "\n")
+    return tombstones
+
+
+async def apply_erasure_tombstones(tombstones: list[dict[str, Any]]) -> int:
+    """Reaplica exclusões (Hard Delete de PII) após restauração de backup antigo."""
+    applied = 0
+    async with db_session.SessionLocal() as session, session.begin():
+        for entry in tombstones:
+            raw_uid = entry.get("user_id")
+            if not isinstance(raw_uid, str) or not raw_uid:
+                continue
+            uid = UUID(raw_uid)
+            row = (
+                (
+                    await session.execute(
+                        text("SELECT id, status FROM users WHERE id = :uid FOR UPDATE"),
+                        {"uid": uid},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                continue
+            has_pii = (
+                await session.execute(
+                    text("SELECT 1 FROM user_pii WHERE user_id = :uid"),
+                    {"uid": uid},
+                )
+            ).scalar_one_or_none()
+            if row["status"] == "erased" and has_pii is None:
+                continue
+            await erase_user_data(
+                session,
+                user_id=uid,
+                actor_id=None,
+                reason="backup_restore",
+            )
+            applied += 1
+    log.info("cli.apply_erasures", applied=applied)
+    return applied
 
 
 async def run_cleanup() -> dict[str, int]:
-    """Executa limpeza periódica de dados expirados (alternativa ao pg_cron)."""
-    removed: dict[str, int] = {}
-    async with SessionLocal() as session, session.begin():
-        for label, sql in _CLEANUP_QUERIES:
-            res = cast(CursorResult[Any], await session.execute(text(sql)))
-            removed[label] = int(res.rowcount or 0)
-    log.info("cli.cleanup", **removed)
+    """Executa limpeza periódica de dados expirados (mesma rotina do Procrastinate)."""
+    removed = await run_retention_cleanup()
     for label, count in removed.items():
         print(f"{label}: {count} removido(s)")
     return removed
@@ -420,6 +552,35 @@ async def run_cleanup() -> dict[str, int]:
 
 async def cmd_cleanup(_args: list[str]) -> int:
     await run_cleanup()
+    return 0
+
+
+async def cmd_list_audit_logs(args: list[str]) -> int:
+    limit = 50
+    if args:
+        try:
+            limit = int(args[0])
+        except ValueError:
+            sys.stderr.write("uso: list-audit-logs [limit]\n")
+            return 2
+    await _list_audit_logs(limit)
+    return 0
+
+
+async def cmd_export_erasure_tombstones(args: list[str]) -> int:
+    out = Path(args[0]) if args else None
+    await export_erasure_tombstones(out)
+    return 0
+
+
+async def cmd_apply_erasures(args: list[str]) -> int:
+    if rc := _need("apply-erasures", 1, args, "<tombstones.json>"):
+        return rc
+    data = json.loads(Path(args[0]).read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise SystemExit("arquivo de tombstones inválido: esperado JSON array")
+    applied = await apply_erasure_tombstones(cast(list[dict[str, Any]], data))
+    print(f"reaplicadas {applied} exclusão(ões)")
     return 0
 
 
@@ -437,6 +598,9 @@ _REGISTRY: dict[str, AsyncCmd] = {
     "list-dead-letters": cmd_list_dead_letters,
     "retry-dead-letter": cmd_retry_dead_letter,
     "discard-dead-letter": cmd_discard_dead_letter,
+    "list-audit-logs": cmd_list_audit_logs,
+    "export-erasure-tombstones": cmd_export_erasure_tombstones,
+    "apply-erasures": cmd_apply_erasures,
     "db-status": cmd_db_status,
     "cleanup": cmd_cleanup,
 }
@@ -456,6 +620,9 @@ def usage() -> None:
         "  python -m app.cli list-dead-letters [limit]\n"
         "  python -m app.cli retry-dead-letter <id>\n"
         "  python -m app.cli discard-dead-letter <id>\n"
+        "  python -m app.cli list-audit-logs [limit]\n"
+        "  python -m app.cli export-erasure-tombstones [output-path]\n"
+        "  python -m app.cli apply-erasures <tombstones-json>\n"
         "  python -m app.cli db-status\n"
         "  python -m app.cli cleanup\n"
     )

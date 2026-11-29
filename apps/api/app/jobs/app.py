@@ -16,6 +16,7 @@ Notas:
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib
 import inspect
 import json
@@ -23,8 +24,8 @@ import os
 import pkgutil
 import re
 import socket
-from collections.abc import Awaitable, Callable
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, cast
 
 import procrastinate
 from opentelemetry import trace
@@ -70,6 +71,49 @@ def _context_job(ctx: Any) -> Job | None:
     return job if isinstance(job, Job) else None
 
 
+_DLQ_REDACT_KEYS = frozenset(
+    {
+        "body",
+        "cpf",
+        "current_password",
+        "email",
+        "html",
+        "new_password",
+        "password",
+        "pending_token",
+        "phone",
+        "secret",
+        "text",
+        "token",
+    }
+)
+
+
+def _fingerprint_value(value: Any) -> str:
+    raw = str(value).strip().lower()
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"fp:{digest}"
+
+
+def sanitize_dead_letter_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Remove PII/segredos dos kwargs antes de persistir em `dead_letters`."""
+    cleaned: dict[str, Any] = {}
+    for key, value in kwargs.items():
+        norm = key.strip().lower()
+        if norm == "to":
+            if isinstance(value, list):
+                cleaned[key] = [_fingerprint_value(item) for item in cast(list[Any], value)]
+            else:
+                cleaned[key] = _fingerprint_value(value)
+        elif norm in _DLQ_REDACT_KEYS:
+            cleaned[key] = "[REDACTED]"
+        elif isinstance(value, Mapping):
+            cleaned[key] = sanitize_dead_letter_kwargs(cast(Mapping[str, Any], value))
+        else:
+            cleaned[key] = value
+    return cleaned
+
+
 def _json_safe(value: Any) -> Any:
     """Normaliza kwargs para JSONB (datas/objetos viram string)."""
     return json.loads(json.dumps(value, default=str))
@@ -90,13 +134,14 @@ async def _record_failure(
 ) -> None:
     """Grava a falha na DLQ; nunca mascara a exceção original."""
     job_id = job.id if job is not None else None
+    safe_kwargs = sanitize_dead_letter_kwargs(kwargs)
     try:
         await record_dead_letter(
             kind=name,
             key=str(job_id or ""),
             payload={
                 "task": name,
-                "kwargs": _json_safe(kwargs),
+                "kwargs": _json_safe(safe_kwargs),
                 "attempts": job.attempts if job is not None else 0,
             },
             error=f"{type(exc).__name__}: {exc}",

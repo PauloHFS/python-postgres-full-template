@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError } from '../api/client'
-import { AuthApi, TwoFactorApi } from '../api/endpoints'
+import { AuthApi, TwoFactorApi, UsersApi } from '../api/endpoints'
 import { adminPolicy, mockSession, renderWithProviders } from '../test/render'
 import { Security } from './Security'
 
@@ -97,5 +97,60 @@ describe('Security (step-up auth)', () => {
       expect(regenSpy).toHaveBeenCalledWith({ current_password: 'senha-correta' }),
     )
     expect(await screen.findByText('AAAA-1111')).toBeInTheDocument()
+  })
+
+  it('excluir conta exige reauth (step-up) antes de chamar DELETE /users/{id}', async () => {
+    const order: string[] = []
+    vi.spyOn(AuthApi, 'reauth').mockImplementation(() => {
+      order.push('reauth')
+      return Promise.resolve({ ok: true })
+    })
+    const deleteSpy = vi.spyOn(UsersApi, 'delete').mockImplementation(() => {
+      order.push('delete')
+      return Promise.resolve()
+    })
+    vi.spyOn(AuthApi, 'logout').mockResolvedValue(undefined)
+
+    const user = userEvent.setup()
+    renderWithProviders(<Security />)
+
+    await user.click(await screen.findByRole('button', { name: 'Excluir minha conta' }))
+    const dialog = screen.getByRole('dialog')
+    await user.type(within(dialog).getByLabelText('Senha atual'), 'senha-correta')
+    await user.click(within(dialog).getByRole('button', { name: 'Excluir permanentemente' }))
+
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(1))
+    expect(order).toEqual(['reauth', 'delete'])
+  })
+
+  it('exportar dados chama GET /users/me/export e dispara download', async () => {
+    const exportSpy = vi.spyOn(UsersApi, 'exportMe').mockResolvedValue({
+      exported_at: '2026-11-29T10:00:00Z',
+      profile: {
+        id: '00000000-0000-0000-0000-000000000001',
+        email: 'admin@example.com',
+        full_name: 'Admin',
+        is_active: true,
+        email_verified_at: null,
+        totp_enabled: false,
+        created_at: '2026-11-29T00:00:00Z',
+      },
+      organizations: [],
+      sessions: [],
+      passkeys: [],
+    })
+    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:lgpd')
+    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    const user = userEvent.setup()
+    renderWithProviders(<Security />)
+
+    await user.click(await screen.findByRole('button', { name: 'Exportar meus dados (JSON)' }))
+
+    await waitFor(() => expect(exportSpy).toHaveBeenCalledTimes(1))
+    expect(createUrlSpy).toHaveBeenCalledTimes(1)
+    expect(clickSpy).toHaveBeenCalledTimes(1)
+    expect(revokeUrlSpy).toHaveBeenCalledWith('blob:lgpd')
   })
 })

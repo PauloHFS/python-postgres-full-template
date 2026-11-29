@@ -11,26 +11,23 @@ schema, crie uma nova revision a partir daqui com
 
 Conteúdo (ordem de criação):
 
-  1. Extensões            (citext obrigatória; pg_cron opcional)
-  2. users                (com trigger updated_at)
-  3. sessions             (FK -> users)
-  4. kv_cache             (UNLOGGED)
-  5. rate_limits          (rate-limit por chave)
-  6. jobs                 (job_rate_limits + dead_letters)
-  7. 2FA em users         (TOTP cols + recovery_codes + passkeys)
-  8. pg_cron jobs         (limpezas agendadas, só se pg_cron existir)
+  1. Extensões            (citext obrigatória; retenção roda no Procrastinate)
+  2. users + user_pii     (identidade técnica separada do PII Vault 1:1)
+  3. organizations        (multi-tenancy + memberships)
+  4. sessions             (FK -> users)
+  5. kv_cache / auth_tokens
+  6. rate_limits + jobs   (job_rate_limits + dead_letters)
+  7. 2FA                  (totp_recovery_codes + user_passkeys)
+  8. LGPD & Auditoria     (erasure_logs + audit_logs + audit_row_changes())
   9. Procrastinate schema
 
 Portabilidade: UUIDs usam `gen_random_uuid()` (built-in desde o PG13), então
-uuid-ossp não é necessária. `pg_cron` é opcional — em bancos gerenciados
-(RDS/Aurora/Cloud SQL) sem a extensão o schema sobe e os jobs de limpeza são
-omitidos com aviso, em vez de o `alembic upgrade head` falhar.
+uuid-ossp não é necessária. `pg_cron` foi removido — a limpeza periódica roda
+via Procrastinate (`retention.cleanup`) e CLI (`python -m app.cli cleanup`).
 
 Idempotente: usa IF NOT EXISTS nos CREATE TABLE principais.
 """
 from typing import Sequence, Union
-
-from sqlalchemy import text
 
 from alembic import op
 
@@ -39,99 +36,6 @@ revision: str = "0001_initial_schema"
 down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
-
-
-# =============================================================================
-# pg_cron: jobs globais (schema `cron`).
-# =============================================================================
-_CRON_JOBS = [
-    {
-        "name": "cleanup-kv-cache",
-        "schedule": "0 * * * *",  # hourly
-        "sql": """
-            DELETE FROM kv_cache
-             WHERE expires_at IS NOT NULL
-               AND expires_at < now() - interval '1 day'
-        """,
-    },
-    {
-        "name": "cleanup-rate-limits",
-        "schedule": "*/15 * * * *",  # every 15min
-        "sql": """
-            DELETE FROM rate_limits
-             WHERE window_start < now() - interval '1 day'
-        """,
-    },
-    {
-        "name": "cleanup-job-rate-limits",
-        "schedule": "*/15 * * * *",  # every 15min
-        "sql": """
-            DELETE FROM job_rate_limits
-             WHERE window_start < now() - interval '1 day'
-        """,
-    },
-    {
-        "name": "cleanup-dead-letters",
-        "schedule": "30 3 * * *",  # daily 03:30
-        "sql": """
-            DELETE FROM dead_letters
-             WHERE status != 'pending'
-               AND created_at < now() - interval '90 days'
-        """,
-    },
-    {
-        "name": "cleanup-recovery-codes-used",
-        "schedule": "0 3 * * *",  # daily 03:00
-        "sql": """
-            DELETE FROM totp_recovery_codes
-             WHERE used_at IS NOT NULL
-               AND used_at < now() - interval '90 days'
-        """,
-    },
-    {
-        "name": "cleanup-old-sessions",
-        "schedule": "0 4 * * *",  # daily 04:00
-        "sql": """
-            DELETE FROM sessions
-             WHERE expires_at < now() - interval '7 days'
-        """,
-    },
-    {
-        "name": "cleanup-auth-tokens",
-        "schedule": "*/15 * * * *",  # every 15min
-        "sql": """
-            DELETE FROM auth_tokens
-             WHERE expires_at < now() - interval '1 hour'
-        """,
-    },
-    {
-        "name": "cleanup-procrastinate-jobs",
-        "schedule": "0 5 * * *",  # daily 05:00
-        "sql": """
-            DELETE FROM procrastinate_jobs j
-             WHERE j.status IN ('succeeded', 'aborted')
-               AND (j.scheduled_at IS NULL OR j.scheduled_at < now() - interval '30 days')
-               AND NOT EXISTS (
-                   SELECT 1
-                     FROM procrastinate_events e
-                    WHERE e.job_id = j.id
-                      AND e.at >= now() - interval '30 days'
-               )
-        """,
-    },
-]
-
-
-def _extension_installed(name: str) -> bool:
-    """True se a extensão já está instalada no banco alvo."""
-    return bool(
-        op.get_bind()
-        .execute(
-            text("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = :name)"),
-            {"name": name},
-        )
-        .scalar()
-    )
 
 
 def _apply_procrastinate_schema() -> None:
@@ -156,45 +60,27 @@ def _apply_procrastinate_schema() -> None:
 # =============================================================================
 def upgrade() -> None:
     # ---------- 1. Extensões -------------------------------------------------
-    # citext é usada pela coluna users.email: sem ela o schema é impossível,
-    # então a criação é obrigatória (não opcional).
+    # citext é usada por user_pii.email e organizations.slug: obrigatória.
     op.execute("CREATE EXTENSION IF NOT EXISTS citext;")
-    # UUIDs usam gen_random_uuid() (built-in desde o PG13): uuid-ossp não entra.
-    # pg_cron é opcional e só é criada se o servidor a oferecer (RDS/Cloud SQL
-    # podem não a ter, ou tê-la sem shared_preload_libraries). A falha de
-    # criação é rebaixada a aviso; o scheduling abaixo já checa a instalação.
-    op.execute("""
-        DO $$
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_available_extensions WHERE name = 'pg_cron'
-            ) THEN
-                BEGIN
-                    CREATE EXTENSION IF NOT EXISTS pg_cron;
-                EXCEPTION WHEN OTHERS THEN
-                    RAISE NOTICE 'pg_cron disponível mas não criada (%): jobs de limpeza omitidos', SQLERRM;
-                END;
-            END IF;
-        END $$;
-    """)
 
-    # ---------- 2. users -----------------------------------------------------
+    # ---------- 2. users (identidade técnica, sem PII) -----------------------
     op.execute("""
         CREATE TABLE IF NOT EXISTS users (
             id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            email             CITEXT NOT NULL UNIQUE,
-            password_hash     TEXT   NOT NULL,
-            full_name         TEXT,
+            status            TEXT NOT NULL DEFAULT 'active'
+                              CONSTRAINT ck_users_status CHECK (status IN ('active', 'erased')),
             is_active         BOOLEAN NOT NULL DEFAULT TRUE,
             is_superuser      BOOLEAN NOT NULL DEFAULT FALSE,
             email_verified_at TIMESTAMPTZ,
+            totp_enabled      BOOLEAN NOT NULL DEFAULT FALSE,
+            totp_confirmed_at TIMESTAMPTZ,
+            legal_hold_until  TIMESTAMPTZ,
+            legal_hold_reason TEXT,
+            erased_at         TIMESTAMPTZ,
             created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
             updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
         );
     """)
-    # GET /users pagina com ORDER BY created_at DESC LIMIT/OFFSET; o btree em
-    # created_at atende a ordenação sem sort da tabela inteira. Não criamos índice
-    # em lower(email) porque a coluna CITEXT já usa o índice único implícito.
     op.create_index("ix_users_created_at", "users", ["created_at"], if_not_exists=True)
 
     # ---------- updated_at trigger
@@ -207,12 +93,29 @@ def upgrade() -> None:
         $$ LANGUAGE plpgsql;
     """)
     # Um statement por op.execute: o Alembic roda com engine async (asyncpg),
-    # que usa prepared statement e rejeita múltiplos comandos no mesmo
-    # ("cannot insert multiple commands into a prepared statement").
+    # que usa prepared statement e rejeita múltiplos comandos no mesmo.
     op.execute("DROP TRIGGER IF EXISTS trg_users_updated_at ON users;")
     op.execute("""
         CREATE TRIGGER trg_users_updated_at
         BEFORE UPDATE ON users
+        FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    """)
+
+    # ---------- 2a. user_pii (PII Vault 1:1 — Hard Delete no esquecimento) ---
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS user_pii (
+            user_id         UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            email           CITEXT NOT NULL UNIQUE,
+            password_hash   TEXT   NOT NULL,
+            full_name       TEXT,
+            totp_secret_enc BYTEA,
+            updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+    """)
+    op.execute("DROP TRIGGER IF EXISTS trg_user_pii_updated_at ON user_pii;")
+    op.execute("""
+        CREATE TRIGGER trg_user_pii_updated_at
+        BEFORE UPDATE ON user_pii
         FOR EACH ROW EXECUTE FUNCTION set_updated_at();
     """)
 
@@ -268,8 +171,6 @@ def upgrade() -> None:
     op.create_index("ix_sessions_expires_at", "sessions", ["expires_at"], if_not_exists=True)
 
     # ---------- 4. kv_cache (UNLOGGED) ---------------------------------------
-    # UNLOGGED: super rápido, mas não replicado/recuperável — exatamente o que
-    # queremos para cache volátil. Se precisar persistir, mude para LOGGED.
     op.execute("""
         CREATE UNLOGGED TABLE IF NOT EXISTS kv_cache (
             key         TEXT PRIMARY KEY,
@@ -296,7 +197,6 @@ def upgrade() -> None:
     op.create_index("ix_auth_tokens_expires_at", "auth_tokens", ["expires_at"], if_not_exists=True)
 
     # ---------- 5. rate_limits -----------------------------------------------
-    # chave opaca (recomendação: "ip:endpoint" ou "user:endpoint"), janela fixa.
     op.execute("""
         CREATE TABLE IF NOT EXISTS rate_limits (
             key          TEXT PRIMARY KEY,
@@ -335,14 +235,7 @@ def upgrade() -> None:
         ON dead_letters (status, created_at);
     """)
 
-    # ---------- 7. 2FA: TOTP + recovery codes + WebAuthn passkeys ------------
-    op.execute("""
-        ALTER TABLE users
-          ADD COLUMN IF NOT EXISTS totp_enabled     BOOLEAN NOT NULL DEFAULT FALSE,
-          ADD COLUMN IF NOT EXISTS totp_secret_enc  BYTEA,
-          ADD COLUMN IF NOT EXISTS totp_confirmed_at TIMESTAMPTZ;
-    """)
-
+    # ---------- 7. 2FA: recovery codes + WebAuthn passkeys -------------------
     op.execute("""
         CREATE TABLE IF NOT EXISTS totp_recovery_codes (
             id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -369,22 +262,105 @@ def upgrade() -> None:
     op.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_passkeys_credential_id ON user_passkeys (credential_id);")
     op.execute("CREATE INDEX IF NOT EXISTS ix_passkeys_user ON user_passkeys (user_id);")
 
-    # ---------- 8. pg_cron jobs ---------------------------------------------
-    # Só agenda se a extensão estiver realmente instalada. Sem pg_cron o
-    # schema continua válido; a limpeza periódica fica a cargo do operador.
-    if _extension_installed("pg_cron"):
-        bind = op.get_bind()
-        for job in _CRON_JOBS:
-            bind.execute(
-                text("SELECT cron.schedule(:name, :schedule, :command)"),
-                {
-                    "name": job["name"],
-                    "schedule": job["schedule"],
-                    "command": job["sql"].strip(),
-                },
-            )
-    else:
-        print("[migration] pg_cron ausente: jobs de limpeza não agendados")
+    # ---------- 8. LGPD: erasure_logs (tombstone) + audit_logs ---------------
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS erasure_logs (
+            id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id   UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+            actor_id  UUID REFERENCES users(id) ON DELETE RESTRICT,
+            reason    TEXT NOT NULL DEFAULT 'user_request'
+                      CONSTRAINT ck_erasure_logs_reason CHECK (
+                          reason IN ('user_request', 'admin_action', 'retention_expired', 'backup_restore')
+                      ),
+            erased_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+    """)
+    op.create_index("ix_erasure_logs_user_id", "erasure_logs", ["user_id"], if_not_exists=True)
+    op.create_index("ix_erasure_logs_erased_at", "erasure_logs", ["erased_at"], if_not_exists=True)
+
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id          BIGSERIAL PRIMARY KEY,
+            entity_type TEXT NOT NULL,
+            entity_id   UUID,
+            action      TEXT NOT NULL,
+            actor_id    UUID REFERENCES users(id) ON DELETE RESTRICT,
+            org_id      UUID REFERENCES organizations(id) ON DELETE SET NULL,
+            trace_id    TEXT,
+            metadata    JSONB NOT NULL DEFAULT '{}'::jsonb,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+    """)
+    op.create_index(
+        "ix_audit_logs_entity",
+        "audit_logs",
+        ["entity_type", "entity_id", "created_at"],
+        if_not_exists=True,
+    )
+    op.create_index("ix_audit_logs_actor_id", "audit_logs", ["actor_id"], if_not_exists=True)
+    op.create_index("ix_audit_logs_org_id", "audit_logs", ["org_id"], if_not_exists=True)
+    op.create_index("ix_audit_logs_created_at", "audit_logs", ["created_at"], if_not_exists=True)
+
+    # Trigger genérico opt-in para futuras tabelas de negócio:
+    # grava apenas o delta em `audit_logs`, omitindo colunas listadas em TG_ARGV.
+    op.execute("""
+        CREATE OR REPLACE FUNCTION audit_row_changes() RETURNS trigger AS $$
+        DECLARE
+            v_actor_raw TEXT := NULLIF(current_setting('app.actor_id', true), '');
+            v_org_raw   TEXT := NULLIF(current_setting('app.org_id', true), '');
+            v_trace_id  TEXT := NULLIF(current_setting('app.trace_id', true), '');
+            v_actor     UUID;
+            v_org       UUID;
+            v_entity_id UUID;
+            v_new       JSONB := '{}'::jsonb;
+            v_old       JSONB := '{}'::jsonb;
+            v_delta     JSONB := '{}'::jsonb;
+            i           INTEGER;
+        BEGIN
+            IF v_actor_raw IS NOT NULL THEN
+                v_actor := v_actor_raw::uuid;
+            END IF;
+            IF v_org_raw IS NOT NULL THEN
+                v_org := v_org_raw::uuid;
+            END IF;
+
+            IF TG_OP IN ('INSERT', 'UPDATE') THEN
+                v_new := to_jsonb(NEW);
+            END IF;
+            IF TG_OP IN ('UPDATE', 'DELETE') THEN
+                v_old := to_jsonb(OLD);
+            END IF;
+
+            FOR i IN 0 .. TG_NARGS - 1 LOOP
+                v_new := v_new - TG_ARGV[i];
+                v_old := v_old - TG_ARGV[i];
+            END LOOP;
+
+            BEGIN
+                v_entity_id := COALESCE((v_new->>'id')::uuid, (v_old->>'id')::uuid);
+            EXCEPTION WHEN OTHERS THEN
+                v_entity_id := NULL;
+            END;
+
+            IF TG_OP = 'INSERT' THEN
+                v_delta := v_new;
+            ELSIF TG_OP = 'DELETE' THEN
+                v_delta := v_old;
+            ELSE
+                SELECT COALESCE(jsonb_object_agg(n.key, n.value), '{}'::jsonb)
+                  INTO v_delta
+                  FROM jsonb_each(v_new) AS n
+                  JOIN jsonb_each(v_old) AS o USING (key)
+                 WHERE n.value IS DISTINCT FROM o.value;
+            END IF;
+
+            INSERT INTO audit_logs (entity_type, entity_id, action, actor_id, org_id, trace_id, metadata)
+            VALUES (TG_TABLE_NAME, v_entity_id, TG_TABLE_NAME || '.' || lower(TG_OP), v_actor, v_org, v_trace_id, v_delta);
+
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+    """)
 
     # ---------- 9. Procrastinate schema -------------------------------------
     # Schema oficial vem direto da lib (nunca duplicar ~600 linhas de SQL).
@@ -396,21 +372,12 @@ def upgrade() -> None:
 # =============================================================================
 def downgrade() -> None:
     # As tabelas procrastinate_* são geridas pela lib; não as dropamos aqui.
-    # Um downgrade que precise removê-las deve fazê-lo à parte.
-
-    bind = op.get_bind()
-    if _extension_installed("pg_cron"):
-        for job in _CRON_JOBS:
-            bind.execute(text("SELECT cron.unschedule(:name)"), {"name": job["name"]})
+    op.execute("DROP FUNCTION IF EXISTS audit_row_changes();")
+    op.execute("DROP TABLE IF EXISTS audit_logs;")
+    op.execute("DROP TABLE IF EXISTS erasure_logs;")
 
     op.execute("DROP TABLE IF EXISTS user_passkeys;")
     op.execute("DROP TABLE IF EXISTS totp_recovery_codes;")
-    op.execute("""
-        ALTER TABLE users
-          DROP COLUMN IF EXISTS totp_enabled,
-          DROP COLUMN IF EXISTS totp_secret_enc,
-          DROP COLUMN IF EXISTS totp_confirmed_at;
-    """)
 
     op.execute("DROP TABLE IF EXISTS rate_limits;")
     op.execute("DROP TABLE IF EXISTS auth_tokens;")
@@ -422,6 +389,8 @@ def downgrade() -> None:
     op.execute("DROP TABLE IF EXISTS memberships;")
     op.execute("DROP TRIGGER IF EXISTS trg_organizations_updated_at ON organizations;")
     op.execute("DROP TABLE IF EXISTS organizations;")
+    op.execute("DROP TRIGGER IF EXISTS trg_user_pii_updated_at ON user_pii;")
+    op.execute("DROP TABLE IF EXISTS user_pii;")
     op.execute("DROP TRIGGER IF EXISTS trg_users_updated_at ON users;")
-    op.execute("DROP FUNCTION IF EXISTS set_updated_at();")
     op.execute("DROP TABLE IF EXISTS users;")
+    op.execute("DROP FUNCTION IF EXISTS set_updated_at();")

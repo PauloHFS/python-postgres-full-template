@@ -37,63 +37,32 @@ Recovery codes são aceitos no lugar do TOTP (caso o usuário perca o app).
 
 ---
 
-## Auditoria (receita opt-in)
+## Auditoria (`audit_logs` e trigger genérico)
 
-O template **não** grava `created_by`/`updated_by` em todas as tabelas. O que existe por default:
+O template inclui na baseline a tabela append-only **`audit_logs`** (sem PII) e a função trigger **`audit_row_changes(...)`** (detalhes completos de privacidade e retenção em [docs/lgpd.md](lgpd.md)):
 
-- `created_at`/`updated_at` com default do banco. O trigger `set_updated_at()` existe **só** em `users`; as outras tabelas não têm `updated_at`.
-- O audit de auth (`auth.login`/`auth.register`/`auth.logout`) é **log estruturado** (structlog): `outcome`, fingerprint sha256 truncado do e-mail e `trace_id`. Serve para observabilidade; **não** é trilha de auditoria consultável — não guarda IP/UA, não é transacional e não sobrevive ao delete do usuário.
+- `created_at`/`updated_at` com default do banco (`set_updated_at()` em `users`, `user_pii` e `organizations`).
+- O audit de auth (`auth.login`/`auth.register`/`auth.logout`) segue como **log estruturado** (structlog): `outcome`, fingerprint sha256 truncado do e-mail e `trace_id`.
+- Eventos de ciclo de vida e segurança (`user.registered`, `user.updated`, `user.erased`, `user.exported`, trocas de senha, 2FA, criação/membros de organização) são gravados na mesma transação via `app/core/audit.py::record_audit(...)` com `trace_id` e metadados sanitizados.
+- Com o **PII Vault** (`users` × `user_pii`, AD-042), `DELETE /users/{id}` preserva `users.id` com `status = 'erased'`, mantendo a integridade referencial de `audit_logs` e `erasure_logs` sem reter dados pessoais.
 
-Por que não `created_by`/`updated_by` por default: nas tabelas de hoje o ator é sempre o próprio usuário (register, 2FA, passkey) — a coluna seria tautológica; `DELETE /users/{id}` é hard delete com `ON DELETE CASCADE`, então a autoria morre junto (e `ON DELETE RESTRICT` quebraria o delete); nas tabelas de sistema (`kv_cache`, `rate_limits`, `job_rate_limits`, `dead_letters`) não há ator humano. A coluna só faz sentido em **tabelas de negócio futuras** (multi-tenant, admin editando recurso de outro). O padrão da indústria é timestamp automático + **uma** tabela de log opt-in com o ator vindo do contexto do request (Django `admin.LogEntry`, Rails PaperTrail, Laravel `spatie/laravel-activitylog`, Prisma/Supabase) — nenhum framework grava `created_by` em todas as tabelas por default.
+Quando o projeto criar novas tabelas de negócio (ex.: `pedidos`), basta anexar a função trigger já instalada na baseline:
 
-Quando o projeto precisar de trilha real (append-only), a receita é **opt-in e por tabela auditada**. Ela não mexe no `UserOut` nem no contrato OpenAPI.
+### 1. Trigger na tabela auditada
 
-### 1. Tabela e trigger
-
-Exemplo para uma tabela `pedidos` com PK `id UUID` (troque os nomes pela tabela real):
+Exemplo para uma tabela `pedidos` (passando nos argumentos as colunas com PII que devem ser omitidas do `metadata`):
 
 ```sql
-CREATE TABLE pedidos_audit (
-  id        BIGSERIAL PRIMARY KEY,
-  thing_id  UUID NOT NULL,
-  action    TEXT NOT NULL CHECK (action IN ('insert', 'update', 'delete')),
-  actor_id  UUID,                          -- NULL = sistema
-  row_data  JSONB NOT NULL,                -- delta, não o before/after completo
-  ts        TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE FUNCTION audit_pedidos() RETURNS trigger AS $$
-DECLARE
-  v_actor UUID := current_setting('app.actor_id', true)::uuid;
-BEGIN
-  INSERT INTO pedidos_audit (thing_id, action, actor_id, row_data)
-  VALUES (
-    COALESCE(NEW.id, OLD.id),
-    lower(TG_OP),
-    v_actor,
-    CASE TG_OP
-      WHEN 'INSERT' THEN to_jsonb(NEW)
-      WHEN 'DELETE' THEN to_jsonb(OLD)
-      ELSE (
-        SELECT COALESCE(jsonb_object_agg(n.key, n.value), '{}'::jsonb)
-        FROM jsonb_each(to_jsonb(NEW)) AS n
-        JOIN jsonb_each(to_jsonb(OLD)) AS o USING (key)
-        WHERE n.value IS DISTINCT FROM o.value
-      )
-    END
-  );
-  RETURN NULL;
-END;
-$$ LANGUAGE plpgsql;
-
 CREATE TRIGGER trg_pedidos_audit
 AFTER INSERT OR UPDATE OR DELETE ON pedidos
-FOR EACH ROW EXECUTE FUNCTION audit_pedidos();
+FOR EACH ROW EXECUTE FUNCTION audit_row_changes('shipping_address_raw', 'cpf_raw');
 ```
 
-O trigger cobre `INSERT`/`UPDATE`/`DELETE`, não `SELECT` nem DDL. `app.actor_id` ausente vira `NULL` (sistema); não sete a variável com string vazia (o cast para `uuid` falha).
+O trigger cobre `INSERT`/`UPDATE`/`DELETE`, não `SELECT` nem DDL. `app.actor_id` ausente ou vazio vira `NULL` (sistema).
 
 ### 2. Ator: `SET LOCAL` na mesma transação
+
+Use `await set_audit_actor(session, actor.id, org_id=...)` (de `app/core/audit.py`), ou diretamente em SQL:
 
 ```sql
 BEGIN;
@@ -108,10 +77,10 @@ O ator vem do **servidor** — a sessão opaca validada no cookie —, **nunca**
 
 ### 3. Privilégios
 
-A role da aplicação precisa de `INSERT` (e `SELECT`, se for consultar) na tabela de auditoria, mas **não** de `UPDATE`/`DELETE`:
+A role da aplicação precisa de `INSERT` (e `SELECT`, se for consultar) em `audit_logs`, mas **não** de `UPDATE`/`DELETE`:
 
 ```sql
-REVOKE UPDATE, DELETE ON pedidos_audit FROM app;
+REVOKE UPDATE, DELETE ON audit_logs, erasure_logs FROM app;
 ```
 
 O trigger roda como invoker; sem o `INSERT` a DML na tabela auditada falha. Se a role da app for **owner** da tabela de auditoria, o `REVOKE` não a limita (owner pode se re-conceder) — crie a tabela com outro owner (o role das migrations) para o append-only valer.
@@ -120,7 +89,7 @@ O trigger roda como invoker; sem o `INSERT` a DML na tabela auditada falha. Se a
 
 - Grave o **delta** (o que mudou), não before/after completo — duplicar PII no log amplia o escopo da LGPD. No `INSERT`/`DELETE` a linha inteira é o delta; omita colunas sensíveis (ex.: `to_jsonb(NEW) - 'campo_sensivel'`).
 - Para identificar o titular use hash/fingerprint do e-mail (o repo já faz sha256 truncado no audit de auth), não o endereço cru.
-- Retenção **menor** que a dos dados de negócio e documentada. A limpeza pode seguir o padrão dos jobs de cleanup do template quando `pg_cron` está disponível.
+- Retenção **menor** que a dos dados de negócio e documentada. A limpeza periódica segue o padrão unificado em [`app/core/retention.py`](../apps/api/app/core/retention.py) via worker Procrastinate (ver [docs/lgpd.md](lgpd.md)).
 
 Guia extraído do README. Índice e atalhos: [README](../README.md).
 

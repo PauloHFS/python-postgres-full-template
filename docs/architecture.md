@@ -1177,41 +1177,31 @@ confiar só em loopback, mas isso não estava explícito no entrypoint.
 
 ---
 
-## AD-033 · Portabilidade do Postgres: pg_cron opcional, uuid-ossp removido, citext obrigatório
+## AD-033 · Portabilidade do Postgres: `pg_cron` substituído pelo Procrastinate, `uuid-ossp` removido, `citext` obrigatório
 
-**Status**: current.
+**Status**: superseded in part by AD-042 (`pg_cron` removido da baseline; retenção unificada no Procrastinate).
 
 **Context**: a baseline criava `uuid-ossp` mesmo com o PG13+ oferecendo `gen_random_uuid()`
-built-in, e criava/agendava `pg_cron` incondicionalmente. Em bancos gerenciados
-(RDS/Aurora/Cloud SQL) a extensão pode não estar disponível ou não estar em
-`shared_preload_libraries`; o `alembic upgrade head` falhava e o schema não subia por causa
-de uma limpeza periódica opcional. `citext` é diferente: a coluna `users.email` depende dela,
-então o schema é impossível sem a extensão.
+built-in, e inicialmente tentava agendar `pg_cron` no banco. Em bancos gerenciados
+(RDS/Aurora/Cloud SQL/Neon) a extensão muitas vezes não está disponível e a imagem oficial
+`postgres:18-alpine` não a embute, além de duplicar o SQL de limpeza entre a migration e a CLI.
+`citext` é diferente: `user_pii.email` e `organizations.slug` dependem dela.
 
 **Decision**:
 - UUIDs usam `DEFAULT gen_random_uuid()`; `uuid-ossp` sai da baseline.
-- `pg_cron` é criada dentro de um bloco `DO` que só executa se `pg_available_extensions` a
-  oferecer; falha de `CREATE EXTENSION` vira `NOTICE`, não erro.
-- Os 6 jobs de limpeza (`kv_cache`, `rate_limits`, `job_rate_limits`, `dead_letters`,
-  recovery codes, sessions) só são agendados se `pg_extension` confirmar a instalação; sem
-  ela a migration imprime um aviso e segue.
-- `downgrade()` só faz `cron.unschedule` quando a extensão está instalada.
+- `pg_cron` foi removido da baseline e de `scripts/postgres-init/01-extensions.sql`: toda a
+  limpeza periódica roda em fonte única (`app/core/retention.py`) via worker Procrastinate
+  (`retention.cleanup`, `@app.periodic(cron="0 4 * * *")`) e CLI (`python -m app.cli cleanup`) — ver **AD-042**.
 - `citext` continua obrigatória (`CREATE EXTENSION IF NOT EXISTS citext` sem guarda).
 - O compose usa a imagem oficial `postgres:18-alpine` (arm64 nativo). `postgis` continua no
-  bootstrap apenas porque o bloco é tolerante: só cria a extensão se a imagem a tiver. A
-  imagem oficial não a tem, então PostGIS/pgvector/pg_cron ficam opt-in por projeto (provider
-  gerenciado ou imagem própria); a antiga `postgis/postgis` era amd64-only (emulada em arm64).
+  bootstrap apenas porque o bloco é tolerante: só cria a extensão se a imagem a tiver.
 - No PG18 o `PGDATA` vive em `/var/lib/postgresql/18/docker` e o volume é
   `/var/lib/postgresql`; o mount `pgdata:/var/lib/postgresql` reflete isso (majors 16/17
   usavam `.../data`).
 
 **Consequences**:
-- O schema sobe em RDS/Aurora/Cloud SQL sem pg_cron; a limpeza periódica passa a ser
-  responsabilidade do operador (job externo).
-- O baseline não falha mais por uma extensão opcional; o aviso no log deixa o trade-off
-  explícito.
-- `citext` permanece um requisito duro do schema, documentado no `docs/postgres.md` e no AGENTS.md.
-- Bancos existentes não precisam remover `uuid-ossp`; a mudança só vale para instalações novas.
+- O schema sobe de forma idêntica em qualquer Postgres 18 (local, RDS, Neon, Cloud SQL) sem extensões de scheduler.
+- `citext` permanece um requisito duro do schema, documentado no `docs/postgres.md` e no `AGENTS.md`.
 - Volume de PG16/17 **não** é reutilizável no PG18 por causa do novo `PGDATA`: instalações
   existentes precisam de dump/restore (o caminho lógico do repo) e de um volume novo. O sintoma é
   o container do Postgres em loop de restart com `mkdir: can't create directory
@@ -1456,79 +1446,31 @@ do Alembic (DDL), que **não** funcionam em `pool_mode=transaction`.
 
 ---
 
-## AD-038 · Auditoria: o que é default e o que é opt-in
+## AD-038 · Auditoria: trilha append-only (`audit_logs`) na baseline + trigger genérico opt-in
 
-**Status**: current.
+**Status**: updated by AD-042.
 
-**Context**: o template registra `created_at`/`updated_at` (default do banco; o
-trigger `set_updated_at()` existe só em `users`) e o audit de auth como log
-estruturado. Surge a pergunta se toda tabela deve ganhar `created_by`/`updated_by`.
-Os frameworks mainstream não fazem isso: Django usa `auto_now_add`/`auto_now` +
-`admin.LogEntry` (só ações do admin, `user` com `CASCADE` apaga a trilha) e o
-`django-auditlog` (delta JSON + actor + action); Rails tem PaperTrail (`versions` +
-`whodunnit` = `current_user.id`, e `lock_version`); Laravel usa
-`spatie/laravel-activitylog` (`activity_log` com `causer`/`subject`/`properties`);
-Prisma documenta `@updatedAt` + exemplo de trigger com GUC; Supabase usa RLS com
-`auth.uid()` + audit logs da plataforma. O padrão é: timestamps automáticos + **uma**
-tabela de log opt-in, com o ator vindo do contexto do request.
+**Context**: o template inicialmente deixava auditoria em banco inteiramente fora da baseline,
+mantendo apenas `created_at`/`updated_at` e log estruturado de auth. Com a adoção do padrão
+LGPD Nível 2 (**AD-042**), `DELETE /users/{id}` preserva a identidade técnica em `users`
+(`status = 'erased'`) em vez de dar `CASCADE` total, viabilizando uma trilha append-only real
+sem quebrar integridade referencial.
 
 **Decision**:
-- O default **não muda**: `created_at`/`updated_at` do banco e o audit de auth como
-  log estruturado (`outcome`, fingerprint sha256 do e-mail, `trace_id`). Esse é o
-  tier que OWASP/ASVS pedem, mas é observabilidade, não trilha consultável: não tem
-  IP/UA, não é transacional e não sobrevive ao delete do usuário.
-- O template **não** adiciona `created_by`/`updated_by`. Nas tabelas atuais o ator é
-  o próprio usuário (register, 2FA, passkey) → coluna tautológica; `DELETE
-  /users/{id}` é hard delete com `CASCADE` → a autoria morre junto (e `RESTRICT`
-  quebraria o delete); nas tabelas de sistema (`kv_cache`, `rate_limits`,
-  `job_rate_limits`, `dead_letters`) não há ator humano. A coluna só se justifica em
-  tabelas de negócio futuras (multi-tenant, admin editando recurso de outro).
-- Auditoria real é **opt-in por projeto e por tabela auditada**: tabela append-only
-  (`<tabela>_audit`), trigger `AFTER INSERT OR UPDATE OR DELETE` gravando o delta em
-  `JSONB`, e o ator via `set_config('app.actor_id', …, true)` na **mesma transação**
-  do DML. A transação explícita é obrigatória porque o `SET LOCAL` morre no fim dela;
-  com pgbouncer em `pool_mode=transaction` isso é seguro por construção (AD-037). A
-  receita completa (DDL, trigger, privilégios, LGPD/retenção) está em `docs/auth.md`,
-  "Auditoria (receita opt-in)".
-- O ator vem da **sessão validada no servidor** (cookie opaco), nunca do body da
-  request — aceitar `updated_by` do cliente é forjar a trilha.
-- A role da aplicação recebe `INSERT`/`SELECT` na tabela de auditoria, mas
-  **nenhum `UPDATE`/`DELETE`** (`REVOKE`): append-only para a app.
-- LGPD: gravar o **delta**, não before/after completo; omitir colunas sensíveis;
-  identificar o titular por hash/fingerprint; retenção menor que a dos dados de
-  negócio e documentada.
-- O trigger não audita `SELECT` nem DDL — só as três operações de linha.
+- O template **não** adiciona `created_by`/`updated_by` universais em todas as tabelas.
+- A baseline inclui a tabela `audit_logs` (append-only, sem PII) e a função trigger
+  `audit_row_changes(...)`:
+  - Eventos de aplicação (registro, atualização, esquecimento, exportação, troca/reset de senha,
+    2FA e multi-tenancy) são gravados na mesma transação via `app/core/audit.py::record_audit(...)`.
+  - Futuras tabelas de negócio (`orders`, `invoices`, `contracts`) anexam `audit_row_changes('col_pii')`
+    e recebem o ator/org/trace via `set_audit_actor(...)` (`SET LOCAL`, seguro com PgBouncer
+    `pool_mode=transaction`, AD-037).
+- O ator vem sempre da sessão validada no servidor, nunca do payload HTTP.
+- `audit_logs` **não** é exposta em endpoint HTTP por padrão (consulta via `python -m app.cli list-audit-logs`).
 
 **Consequences**:
-- Nenhuma migration, campo ou mudança de contrato OpenAPI (`UserOut` fica como
-  está). O default continua barato.
-- Um projeto com requisito de compliance adiciona a receita só nas tabelas que
-  importam: cada tabela auditada ganha um trigger, uma tabela de log e o custo de
-  escrita correspondente.
-- O audit de auth continua sendo log de observabilidade; não o trate como prova de
-  conformidade. A trilha consultável é a tabela opt-in.
-
-**Limites**:
-- Append-only por privilégio **não é WORM**: owner/superuser do banco ainda pode
-  reescrever a tabela. Armazenamento imutável externo não faz parte do template.
-- O trigger roda como invoker; se a role da app não tiver `INSERT` na tabela de
-  auditoria, a DML na tabela auditada falha.
-- Cobertura é DML de linha; `SELECT` e DDL não entram na trilha.
-- A receita é por tabela: não existe auditoria automática de tabelas futuras.
-
-**Rejeitados**:
-- **CDC (`pgoutput` + Debezium) e `pgAudit`**: um segundo sistema para operar, PII no
-  log de sessão e, no CDC, `wal_level=logical`. Custo desproporcional ao template.
-- **Soft delete global**: não é auditoria; exige `WHERE deleted_at IS NULL` em toda
-  query, índice parcial e `UNIQUE NULLS NOT DISTINCT` para não quebrar constraints.
-- **Outbox/event log próprio**: o Procrastinate já é a fila; outbox resolve dual
-  write, não requisito de compliance.
-- **`updated_by` universal**: mesma tautologia do `created_by` nas tabelas atuais.
-- **System versioning / temporal tables do PG18**: **não existem**. O PG18 trouxe
-  apenas *temporal constraints* (`WITHOUT OVERLAPS`/`PERIOD`); o patch do Commitfest
-  2316 foi devolvido em 2021 e as extensões third-party estão paradas.
-- **Expor `xmin`**: é token interno do PG, sofre freeze/wraparound; lock otimista em
-  Core usa uma coluna `version` explícita.
+- A trilha sobrevive ao exercício do direito ao esquecimento sem reter PII do titular apagado.
+- Em produção, `REVOKE UPDATE, DELETE ON audit_logs, erasure_logs FROM app;` reforça o modelo append-only.
 
 ---
 
@@ -1573,3 +1515,30 @@ tabela de log opt-in, com o ator vindo do contexto do request.
   constraints multi-tenant, concorrência de `auth_tokens`, rate limits, filtros SQL ABAC e DLQ contra PostgreSQL 18 real (`just test-integration` e job `backend-integration` no CI).
 - O Postgres vem de **testcontainers** (`postgres:18-alpine` efêmero, fixture de sessão em `tests/integration/conftest.py`); `TEST_DATABASE_URL` tem precedência para usar um banco existente. Sem Docker, a suíte é **pulada** localmente e **falha** quando `CI=true`.
 - Frontend utiliza `@tanstack/react-query` para cache/invalidação de servidor, `<dialog>` nativo acessível (`ConfirmDialog`, `PasswordConfirmModal`) e `vitest` + `@testing-library/react` em `just web-test`.
+
+---
+
+## AD-042 · LGPD Privacy by Design: PII Vault (`users` × `user_pii`), Auditoria append-only e Retenção unificada no Procrastinate
+
+**Status**: current.
+
+**Context**: o modelo anterior guardava PII diretamente na tabela `users` e apagava com `DELETE FROM users CASCADE`. Isso resolvia contas simples, mas quebraria projetos com tabelas transacionais/fiscais (`orders`, `fiscal_documents`, `audit_logs`), além de deixar PII em `rate_limits` (`acct:<scope>:<email>`), organizações pessoais órfãs após exclusão, `dead_letters`, logs/Sentry e retenção dependente de `pg_cron` (ausente em vários provedores gerenciados).
+
+**Decision**:
+- **Nível 1 (Higiene)**:
+  - `rate_limits`: chaves por conta usam `blind_index` HMAC-SHA256 (`app/core/crypto.py`), sem e-mail cru.
+  - `logging.py` e `observability.py`: `redact_pii` em logs estruturados e `send_default_pii=False` + `scrub_sentry_event` no Rustrak/Sentry.
+  - `jobs/app.py`: `sanitize_dead_letter_kwargs` redige `text`/`html`/`body`/`token`/`password` e converte `to` em fingerprint `fp:<sha256[:12]>` antes de gravar `dead_letters`.
+  - **Retenção unificada no Procrastinate**: `pg_cron` sai da baseline; `app/core/retention.py` centraliza todas as purgas e roda via task periódica `retention.cleanup` (`@app.periodic(cron="0 4 * * *")`) e `python -m app.cli cleanup`.
+- **Nível 2 (PII Vault + Auditoria + Portabilidade)**:
+  - Separação `users` (identidade técnica imutável, `status IN ('active', 'erased')`, `legal_hold_until`, `erased_at`) × `user_pii` (cofre 1:1 com Hard Delete no esquecimento).
+  - Auto-exclusão (`DELETE /api/v1/users/{id}`) exige step-up auth (`verify_step_up`), bloqueia com `409` se houver `legal_hold_until` ativo ou único `owner` de org compartilhada, apaga orgs de membro único, remove `user_pii` e registra `erasure_logs` + `audit_logs`.
+  - Portabilidade (Art. 18 LGPD): `GET /api/v1/users/me/export` (`UserDataExportOut`).
+  - `app/core/crypto.py`: HKDF-SHA256 por finalidade (`totp`, `pii`, `blind-index`, `rate-limit`), AES-256-GCM com AAD (`encrypt_pii`/`decrypt_pii`) e `blind_index`.
+  - Tombstones pós-restore via CLI: `export-erasure-tombstones` e `apply-erasures`.
+- **Nível 3 (Crypto-Shredding com KMS)**: documentado como evolução futura em `docs/lgpd.md` para cenários com Event Sourcing/Kafka/Data Lake ou backups multi-anuais, sem complexidade prematura no template.
+
+**Consequences**:
+- Conformidade LGPD ponta a ponta mantendo 100% da arquitetura Postgres-only (**AD-001**).
+- Toda query de autenticação/listagem de usuários ativos faz `JOIN user_pii` filtrando `u.status = 'active'`.
+- `just test-integration` e `docs/lgpd.md` passam a cobrir o ciclo completo de esquecimento, retenção legal, portabilidade e auditoria.

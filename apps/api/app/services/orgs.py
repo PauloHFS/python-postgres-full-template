@@ -14,6 +14,7 @@ from sqlalchemy import CursorResult, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.audit import record_audit
 from app.core.logging import get_logger
 from app.permissions import (
     Action,
@@ -205,6 +206,14 @@ async def create_org(
         text("UPDATE sessions SET active_org_id = :oid WHERE id = :sid"),
         {"oid": org_id, "sid": session_id},
     )
+    await record_audit(
+        session,
+        entity_type="organization",
+        entity_id=org_id,
+        action="org.created",
+        actor_id=actor.id,
+        org_id=org_id,
+    )
     await session.commit()
     log.info("orgs.created", org_id=str(org_id), actor_id=str(actor.id))
     return OrgMembershipOut(
@@ -246,11 +255,13 @@ async def switch_active_org(
 
 
 _LIST_MEMBERS_SQL = """
-    SELECT m.user_id, u.email, u.full_name, m.role, m.created_at AS joined_at
+    SELECT m.user_id, p.email, p.full_name, m.role, m.created_at AS joined_at
       FROM memberships m
       JOIN users u ON u.id = m.user_id
+      JOIN user_pii p ON p.user_id = u.id
      WHERE __SCOPE__
        AND m.org_id = :oid
+       AND u.status = 'active'
      ORDER BY m.created_at ASC
 """
 
@@ -296,7 +307,12 @@ async def add_org_member(
     user_row = (
         (
             await session.execute(
-                text("SELECT id, email, full_name, is_active FROM users WHERE email = :e"),
+                text(
+                    "SELECT u.id, p.email, p.full_name, u.is_active "
+                    "FROM users u "
+                    "JOIN user_pii p ON p.user_id = u.id "
+                    "WHERE p.email = :e AND u.status = 'active'"
+                ),
                 {"e": email},
             )
         )
@@ -322,6 +338,15 @@ async def add_org_member(
             )
             .mappings()
             .first()
+        )
+        await record_audit(
+            session,
+            entity_type="membership",
+            entity_id=user_row["id"],
+            action="membership.created",
+            actor_id=actor.id,
+            org_id=org_id,
+            metadata={"role": role.value},
         )
         await session.commit()
     except IntegrityError:
@@ -384,10 +409,11 @@ async def update_org_member_role(
             await session.execute(
                 text(
                     """
-                    SELECT m.role, m.created_at, u.email, u.full_name
+                    SELECT m.role, m.created_at, p.email, p.full_name
                       FROM memberships m
                       JOIN users u ON u.id = m.user_id
-                     WHERE m.org_id = :oid AND m.user_id = :uid
+                      JOIN user_pii p ON p.user_id = u.id
+                     WHERE m.org_id = :oid AND m.user_id = :uid AND u.status = 'active'
                     """
                 ),
                 {"oid": org_id, "uid": member_user_id},
@@ -412,6 +438,15 @@ async def update_org_member_role(
     await session.execute(
         text("UPDATE memberships SET role = :role WHERE org_id = :oid AND user_id = :uid"),
         {"role": new_role.value, "oid": org_id, "uid": member_user_id},
+    )
+    await record_audit(
+        session,
+        entity_type="membership",
+        entity_id=member_user_id,
+        action="membership.role_updated",
+        actor_id=actor.id,
+        org_id=org_id,
+        metadata={"previous_role": current["role"], "new_role": new_role.value},
     )
     await session.commit()
     log.info(
@@ -474,6 +509,15 @@ async def remove_org_member(
                 "WHERE user_id = :uid AND active_org_id = :oid"
             ),
             {"uid": member_user_id, "oid": org_id},
+        )
+        await record_audit(
+            session,
+            entity_type="membership",
+            entity_id=member_user_id,
+            action="membership.deleted",
+            actor_id=actor.id,
+            org_id=org_id,
+            metadata={"role": current["role"]},
         )
     await session.commit()
     log.info("orgs.member_removed", org_id=str(org_id), target_user_id=str(member_user_id))

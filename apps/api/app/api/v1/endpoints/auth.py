@@ -18,6 +18,7 @@ from app.api.deps import DB, CurrentSession, CurrentUser
 from app.api.schemas import OkOut, Password, UserOut
 from app.core import auth_tokens
 from app.core import totp as totp_mod
+from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.observability import inject_trace_context
@@ -229,12 +230,10 @@ async def register(payload: RegisterIn, session: DB) -> UserOut:
                 await session.execute(
                     text(
                         """
-                    INSERT INTO users (email, password_hash, full_name)
-                    VALUES (:email, :ph, :name)
-                    RETURNING id, email, full_name, is_active, is_superuser, email_verified_at
+                    INSERT INTO users DEFAULT VALUES
+                    RETURNING id, is_active, is_superuser, email_verified_at
                     """
-                    ),
-                    {"email": payload.email, "ph": ph, "name": payload.full_name},
+                    )
                 )
             )
             .mappings()
@@ -242,23 +241,62 @@ async def register(payload: RegisterIn, session: DB) -> UserOut:
         )
         if not row:
             raise HTTPException(400, "could not create user")
+        pii_row = (
+            (
+                await session.execute(
+                    text(
+                        """
+                    INSERT INTO user_pii (user_id, email, password_hash, full_name)
+                    VALUES (:uid, :email, :ph, :name)
+                    RETURNING email, full_name
+                    """
+                    ),
+                    {
+                        "uid": row["id"],
+                        "email": payload.email,
+                        "ph": ph,
+                        "name": payload.full_name,
+                    },
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if not pii_row:
+            raise HTTPException(400, "could not create user")
         org_id = await create_personal_org(
             session,
             user_id=row["id"],
-            email=str(row["email"]),
-            full_name=row["full_name"],
+            email=str(pii_row["email"]),
+            full_name=pii_row["full_name"],
+        )
+        await record_audit(
+            session,
+            entity_type="user",
+            entity_id=row["id"],
+            action="user.registered",
+            actor_id=row["id"],
+            org_id=org_id,
         )
         await session.commit()
     except IntegrityError:
         raise HTTPException(status_code=409, detail="email already registered") from None
-    await _issue_email_verification(email=str(row["email"]), user_id=str(row["id"]))
+    await _issue_email_verification(email=str(pii_row["email"]), user_id=str(row["id"]))
     log.info(
         "auth.register",
         outcome="success",
         email_fp=_email_fingerprint(payload.email),
         user_id=str(row["id"]),
     )
-    return UserOut(**dict(row), active_org_id=org_id)
+    return UserOut(
+        id=row["id"],
+        email=pii_row["email"],
+        full_name=pii_row["full_name"],
+        is_active=row["is_active"],
+        is_superuser=row["is_superuser"],
+        email_verified_at=row["email_verified_at"],
+        active_org_id=org_id,
+    )
 
 
 @router.post(
@@ -273,9 +311,11 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
         (
             await session.execute(
                 text(
-                    "SELECT id, email, password_hash, full_name, is_superuser, is_active, "
-                    "totp_enabled, email_verified_at "
-                    "FROM users WHERE email = :e"
+                    "SELECT u.id, p.email, p.password_hash, p.full_name, u.is_superuser, "
+                    "u.is_active, u.totp_enabled, u.email_verified_at "
+                    "FROM users u "
+                    "JOIN user_pii p ON p.user_id = u.id "
+                    "WHERE p.email = :e AND u.status = 'active'"
                 ),
                 {"e": payload.email},
             )
@@ -419,14 +459,21 @@ async def verify_email(payload: EmailVerifyIn, session: DB) -> OkOut:
         await session.execute(
             text(
                 "UPDATE users SET email_verified_at = COALESCE(email_verified_at, now()) "
-                "WHERE id = :uid"
+                "WHERE id = :uid AND status = 'active'"
             ),
             {"uid": user_id},
         ),
     )
-    await session.commit()
     if not res.rowcount:
         raise HTTPException(status_code=400, detail="invalid or expired verification token")
+    await record_audit(
+        session,
+        entity_type="user",
+        entity_id=UUID(user_id),
+        action="user.email_verified",
+        actor_id=UUID(user_id),
+    )
+    await session.commit()
     log.info("auth.email.verified", user_id=user_id)
     return OkOut(ok=True)
 
@@ -553,7 +600,7 @@ async def change_password(
     validate_nist_password(payload.new_password, user.email)
     new_hash = await hash_password_async(payload.new_password)
     await session.execute(
-        text("UPDATE users SET password_hash = :ph WHERE id = :id"),
+        text("UPDATE user_pii SET password_hash = :ph WHERE user_id = :id"),
         {"ph": new_hash, "id": user.id},
     )
     # Revoga outras sessões ativas, preservando a atual.
@@ -568,6 +615,13 @@ async def change_password(
             text("DELETE FROM sessions WHERE user_id = :uid"),
             {"uid": user.id},
         )
+    await record_audit(
+        session,
+        entity_type="user",
+        entity_id=user.id,
+        action="user.password_changed",
+        actor_id=user.id,
+    )
     await session.commit()
     log.info("auth.password.change", outcome="success", user_id=str(user.id))
     return OkOut(ok=True)
@@ -583,7 +637,12 @@ async def forgot_password(payload: ForgotPasswordIn, session: DB) -> OkOut:
     row = (
         (
             await session.execute(
-                text("SELECT id, email, is_active FROM users WHERE email = :e"),
+                text(
+                    "SELECT u.id, p.email, u.is_active "
+                    "FROM users u "
+                    "JOIN user_pii p ON p.user_id = u.id "
+                    "WHERE p.email = :e AND u.status = 'active'"
+                ),
                 {"e": payload.email},
             )
         )
@@ -600,7 +659,7 @@ async def forgot_password(payload: ForgotPasswordIn, session: DB) -> OkOut:
     await auth_tokens.put(
         f"pwd_reset:{token_hash}",
         "pwd_reset",
-        {"user_id": str(row["id"]), "email": str(row["email"])},
+        {"user_id": str(row["id"])},
         ttl_s=_PASSWORD_RESET_TTL_S,
     )
     reset_url = f"{settings.web_origin.rstrip('/')}/reset-password?token={raw_token}"
@@ -652,19 +711,38 @@ async def reset_password(payload: ResetPasswordIn, session: DB) -> OkOut:
         raise HTTPException(status_code=400, detail="invalid or expired token")
 
     user_id = raw_uid
-    raw_email = cached.get("email")
-    validate_nist_password(
-        payload.new_password,
-        raw_email if isinstance(raw_email, str) else None,
+    pii_row = (
+        (
+            await session.execute(
+                text(
+                    "SELECT p.email FROM users u "
+                    "JOIN user_pii p ON p.user_id = u.id "
+                    "WHERE u.id = :id AND u.status = 'active'"
+                ),
+                {"id": user_id},
+            )
+        )
+        .mappings()
+        .first()
     )
+    if not pii_row:
+        raise HTTPException(status_code=400, detail="invalid or expired token")
+    validate_nist_password(payload.new_password, str(pii_row["email"]))
     new_hash = await hash_password_async(payload.new_password)
     await session.execute(
-        text("UPDATE users SET password_hash = :ph WHERE id = :id"),
+        text("UPDATE user_pii SET password_hash = :ph WHERE user_id = :id"),
         {"ph": new_hash, "id": user_id},
     )
     await session.execute(
         text("DELETE FROM sessions WHERE user_id = :uid"),
         {"uid": user_id},
+    )
+    await record_audit(
+        session,
+        entity_type="user",
+        entity_id=UUID(user_id),
+        action="user.password_reset",
+        actor_id=UUID(user_id),
     )
     await session.commit()
     log.info("auth.password.reset", outcome="success", user_id=user_id)
@@ -692,7 +770,12 @@ async def request_email_otp(payload: EmailOtpRequestIn, session: DB) -> OkOut:
     row = (
         (
             await session.execute(
-                text("SELECT id, email, is_active FROM users WHERE email = :e"),
+                text(
+                    "SELECT u.id, p.email, u.is_active "
+                    "FROM users u "
+                    "JOIN user_pii p ON p.user_id = u.id "
+                    "WHERE p.email = :e AND u.status = 'active'"
+                ),
                 {"e": payload.email},
             )
         )
@@ -791,8 +874,11 @@ async def verify_email_otp(
         (
             await session.execute(
                 text(
-                    "SELECT id, email, full_name, is_superuser, is_active, totp_enabled, email_verified_at "
-                    "FROM users WHERE id = :uid"
+                    "SELECT u.id, p.email, p.full_name, u.is_superuser, u.is_active, "
+                    "u.totp_enabled, u.email_verified_at "
+                    "FROM users u "
+                    "JOIN user_pii p ON p.user_id = u.id "
+                    "WHERE u.id = :uid AND u.status = 'active'"
                 ),
                 {"uid": user_id},
             )

@@ -7,6 +7,7 @@
 import type { components } from './schema'
 
 export type UserOut = components['schemas']['UserOut']
+export type UserDataExportOut = components['schemas']['UserDataExportOut']
 export type RegisterIn = components['schemas']['RegisterIn']
 export type LoginIn = components['schemas']['LoginIn']
 export type PasswordChangeIn = components['schemas']['PasswordChangeIn']

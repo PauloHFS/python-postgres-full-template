@@ -2,7 +2,7 @@
 -- Bootstrap de extensões. Roda na primeira inicialização do cluster
 -- (via /docker-entrypoint-initdb.d). Idempotente e tolerante: cada extensão é
 -- criada num bloco próprio. Se a imagem não trouxer os arquivos de controle
--- (ex.: `postgis`/`vector`/`pg_cron` na postgres:18-alpine), o bloco emite
+-- (ex.: `postgis`/`vector` na postgres:18-alpine), o bloco emite
 -- NOTICE e o script segue — sem abortar as extensões seguintes. `citext`
 -- (exigida pela migration) e as demais contrib abaixo vêm na imagem oficial.
 -- =============================================================================
@@ -29,5 +29,5 @@ DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS pgcrypto; EXCEPTION WHEN OTHERS THEN 
 -- UUIDs nativos (v4/v7)
 DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS "uuid-ossp"; EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'uuid-ossp indisponível nesta imagem: %', SQLERRM; END $$;
 
--- Cron jobs (limpeza automática de tabelas efêmeras; opcional por design)
-DO $$ BEGIN CREATE EXTENSION IF NOT EXISTS pg_cron; EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'pg_cron indisponível nesta imagem: %', SQLERRM; END $$;
+-- Retenção e limpeza periódica rodam no worker Procrastinate (`retention.cleanup`),
+-- dispensando `pg_cron` para manter portabilidade em qualquer Postgres 18 gerenciado.

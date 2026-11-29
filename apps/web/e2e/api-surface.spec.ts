@@ -107,6 +107,9 @@ test.afterAll(async () => {
   if (normalUser && adminSession) {
     await adminSession.delete(`/api/v1/users/${normalUser.id}`)
   } else if (normalUser && normalSession) {
+    await normalSession.post('/api/v1/auth/reauth', {
+      data: { current_password: normalUser.password },
+    })
     await normalSession.delete(`/api/v1/users/${normalUser.id}`)
   }
   await normalSession?.dispose()
@@ -155,7 +158,26 @@ test('GET /users/me devolve o próprio e-mail', async ({ request }) => {
   expect(body.email).toBe(user.email)
 })
 
-test('DELETE /users/{id} do próprio usuário apaga a conta e invalida a sessão', async ({
+test('GET /users/me/export devolve dados do titular para portabilidade LGPD', async ({
+  request,
+}) => {
+  const ready = await stackReady(request)
+  test.skip(!ready, 'stack real indisponível (API/Postgres fora do ar)')
+
+  const { user, session } = await getNormalSession()
+  const res = await session.get('/api/v1/users/me/export')
+  expect(res.status()).toBe(200)
+
+  const body = (await res.json()) as {
+    profile: { id: string; email: string }
+    organizations: unknown[]
+  }
+  expect(body.profile.id).toBe(user.id)
+  expect(body.profile.email).toBe(user.email)
+  expect(Array.isArray(body.organizations)).toBe(true)
+})
+
+test('DELETE /users/{id} do próprio usuário exige step-up auth, apaga PII e invalida a sessão', async ({
   request,
 }) => {
   const ready = await stackReady(request)
@@ -165,10 +187,18 @@ test('DELETE /users/{id} do próprio usuário apaga a conta e invalida a sessão
   const target = await registerUser()
   const session = await loginAs(target.email, target.password)
   try {
+    const withoutStepUp = await session.delete(`/api/v1/users/${target.id}`)
+    expect(withoutStepUp.status()).toBe(401)
+
+    const reauth = await session.post('/api/v1/auth/reauth', {
+      data: { current_password: target.password },
+    })
+    expect(reauth.status()).toBe(200)
+
     const del = await session.delete(`/api/v1/users/${target.id}`)
     expect(del.status()).toBe(204)
 
-    // ON DELETE CASCADE derruba as sessões; o cookie antigo vira 401.
+    // PII Vault removido e sessões encerradas; o cookie antigo vira 401.
     const me = await session.get('/api/v1/auth/me')
     expect(me.status()).toBe(401)
   } finally {

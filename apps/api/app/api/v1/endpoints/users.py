@@ -7,12 +7,13 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app.api.deps import DB, CurrentActor, CurrentSession
-from app.api.schemas import UserOut, UserUpdateIn
+from app.api.deps import DB, CurrentActor, CurrentSession, verify_step_up
+from app.api.schemas import UserDataExportOut, UserOut, UserUpdateIn
 from app.core.ratelimit import rate_limit
+from app.core.security import clear_session_cookie
 from app.services import outbound_email
 from app.services import users as users_service
 
@@ -46,6 +47,20 @@ async def get_me(ctx: CurrentSession) -> UserOut:
     return UserOut.model_validate(ctx.user).model_copy(update={"active_org_id": ctx.active_org_id})
 
 
+@router.get(
+    "/me/export",
+    response_model=UserDataExportOut,
+    dependencies=[Depends(rate_limit("users.export", limit=5, window_s=3600))],
+)
+async def export_me(
+    ctx: CurrentSession,
+    actor: CurrentActor,
+    session: DB,
+) -> UserDataExportOut:
+    """Exporta os dados pessoais do usuário autenticado (Art. 18, II e V da LGPD)."""
+    return await users_service.export_user_data(session, actor, ctx.user.id)
+
+
 @router.patch("/{user_id}", response_model=UserOut)
 async def update_user(
     user_id: UUID, payload: UserUpdateIn, actor: CurrentActor, session: DB
@@ -55,8 +70,18 @@ async def update_user(
 
 
 @router.delete("/{user_id}", status_code=204, response_model=None)
-async def delete_user(user_id: UUID, actor: CurrentActor, session: DB) -> None:
+async def delete_user(
+    user_id: UUID,
+    ctx: CurrentSession,
+    actor: CurrentActor,
+    session: DB,
+    response: Response,
+) -> None:
+    if actor.id == user_id:
+        await verify_step_up(ctx)
     await users_service.delete_user(session, actor, user_id)
+    if actor.id == user_id:
+        clear_session_cookie(response)
 
 
 @router.post(

@@ -24,6 +24,7 @@ from typing import cast
 from fastapi import HTTPException, Request, status
 from sqlalchemy import text
 
+from app.core.crypto import blind_index
 from app.db.session import SessionLocal
 
 # SQL puro, exposto para fácil verificação em testes unitários.
@@ -58,8 +59,9 @@ def is_blocked(count: int, limit: int) -> bool:
 
 
 def build_account_key(scope: str, account: str) -> str:
-    """Chave por conta: `acct:<scope>:<account>` (normalizada em lowercase)."""
-    return f"acct:{scope}:{account.lower()}"
+    """Chave por conta: `acct:<scope>:<hmac_sha256>` (sem PII em claro na tabela)."""
+    digest = blind_index(account, purpose="rate-limit", normalize=True)[:32]
+    return f"acct:{scope}:{digest}"
 
 
 async def enforce_account_limit(scope: str, account: str, *, limit: int, window_s: int) -> None:

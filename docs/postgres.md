@@ -10,19 +10,19 @@ Guia de Postgres-only do monorepo: como cada necessidade vira uma tabela, extens
 | **Filas / jobs**            | Procrastinate 3.10.0 (Postgres-only, heartbeat/stall built-in, DLQ em `dead_letters`) — escala, ACID |
 | **Sessões de auth**        | Tabela `sessions` com token opaco + hash — revogação instantânea, sem Redis                      |
 | **Rate limiting**          | Tabela `rate_limits` + janela fixa via `INSERT … ON CONFLICT DO UPDATE`                           |
-| **Limpeza automática**     | `pg_cron` quando disponível — 6 jobs (kv_cache, rate_limits, job_rate_limits, dead_letters, recovery codes, sessions); opcional em RDS/Aurora/Cloud SQL |
+| **Limpeza automática**     | Task periódica `retention.cleanup` no Procrastinate + CLI `python -m app.cli cleanup` (`app/core/retention.py`) — 100% portável sem `pg_cron` |
 | **Grafos / hierarquia**    | Extensão `ltree` (contrib, criada pelo init) + CTEs recursivas — paths, subárvores, ancestry     |
 | **Full-text / fuzzy**      | Extensões `pg_trgm` + `unaccent` (contrib, criadas pelo init) — busca tolerante a typo e acentos  |
 | **Geoespacial**            | **Opt-in por projeto**: PostGIS não vem na imagem oficial; use imagem própria ou provider (RDS)   |
 | **Embeddings / RAG**       | **Opt-in por projeto**: `pgvector` não vem na imagem oficial (`vector(1536)` + ivfflat/hnsw)      |
-| **Schedules / cron**       | `pg_cron` **opcional** (não vem na imagem oficial; o cleanup só agenda quando disponível)         |
+| **Schedules / cron**       | Procrastinate `@app.periodic(cron=...)` no worker (AD-042)                                        |
 | **Lock distribuído**       | `pg_try_advisory_lock` + `pg_advisory_unlock`                                                    |
 
-Só `citext` é **obrigatória** — a coluna `users.email` depende dela e a migration a cria. As extensões contrib já vêm na `postgres:18-alpine` (nada além de `citext` é usado pelo app hoje); PostGIS, pgvector e pg_cron exigem provider gerenciado ou imagem própria.
+Só `citext` é **obrigatória** — as colunas `user_pii.email` e `organizations.slug` dependem dela e a migration a cria. As extensões contrib já vêm na `postgres:18-alpine` (nada além de `citext` é usado pelo app hoje); PostGIS e `pgvector` exigem provider gerenciado ou imagem própria.
 
-## Extensões opt-in (PostGIS, pgvector, pg_cron)
+## Extensões opt-in (PostGIS, pgvector)
 
-O init `../scripts/postgres-init/01-extensions.sql` é tolerante: cada extensão roda num bloco `DO`/`EXCEPTION` e, se a imagem não tiver o pacote, vira `NOTICE` em vez de abortar. Então habilitar uma extensão extra é usar uma imagem que a tenha (`pg_cron` também exige `shared_preload_libraries=pg_cron` no start):
+O init `../scripts/postgres-init/01-extensions.sql` é tolerante: cada extensão roda num bloco `DO`/`EXCEPTION` e, se a imagem não tiver o pacote, vira `NOTICE` em vez de abortar. Então habilitar uma extensão extra é usar uma imagem que a tenha:
 
 **Imagem própria (PostGIS no arm64)** — a `postgis/postgis` é amd64-only (em arm64 roda emulada). Use a oficial Debian/trixie + o pacote do PGDG:
 
@@ -103,8 +103,8 @@ await defer_job(
 )
 ```
 
-As tabelas e o cleanup (`pg_cron`, quando disponível) vivem na baseline: `job_rate_limits` expira em
-1 dia; `dead_letters` resolvidas/descartadas expiram em 90 dias. Opere a DLQ por
+As tabelas e o cleanup unificado (`retention.cleanup` no Procrastinate + `cli cleanup`) cobrem: `job_rate_limits` expira em
+1 dia; `dead_letters` resolvidas/descartadas expiram em 90 dias e `pending` antigas em 30 dias; `procrastinate_jobs` finalizados em 7 dias. Opere a DLQ por
 CLI: `python -m app.cli list-dead-letters`, `retry-dead-letter <id>` e
 `discard-dead-letter <id>`.
 

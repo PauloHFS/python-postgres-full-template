@@ -30,6 +30,7 @@ type StepUpAction =
   | { kind: 'totp-regenerate' }
   | { kind: 'totp-reconfigure' }
   | { kind: 'passkey-delete'; id: string; name: string }
+  | { kind: 'delete-account' }
   | null
 
 /**
@@ -70,8 +71,8 @@ export function Security() {
   const [stepUpAction, setStepUpAction] = useState<StepUpAction>(null)
   const [stepUpError, setStepUpError] = useState<string | null>(null)
   const [stepUpBusy, setStepUpBusy] = useState(false)
-  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false)
   const [confirmRevokeOthers, setConfirmRevokeOthers] = useState(false)
+  const [exportBusy, setExportBusy] = useState(false)
 
   // Troca de senha
   const [currentPassword, setCurrentPassword] = useState('')
@@ -185,6 +186,14 @@ export function Security() {
         await TwoFactorApi.passkeyDelete(stepUpAction.id)
         setSuccess('Passkey removida.')
         await queryClient.invalidateQueries({ queryKey: queryKeys.twofa.status })
+      } else if (stepUpAction.kind === 'delete-account') {
+        if (!user) return
+        await AuthApi.reauth({ current_password: password })
+        await UsersApi.delete(user.id)
+        setStepUpAction(null)
+        await logout()
+        navigate('/login', { replace: true })
+        return
       }
       setStepUpAction(null)
     } catch (err) {
@@ -277,18 +286,27 @@ export function Security() {
     }
   }
 
-  async function handleDeleteOwnAccount() {
-    if (!user || busy) return
-    setBusy(true)
+  async function handleExportMyData() {
+    if (exportBusy) return
+    setError(null)
+    setSuccess(null)
+    setExportBusy(true)
     try {
-      await UsersApi.delete(user.id)
-      setConfirmDeleteAccount(false)
-      await logout()
-      navigate('/login', { replace: true })
+      const data = await UsersApi.exportMe()
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'meus-dados-lgpd.json'
+      link.click()
+      URL.revokeObjectURL(url)
+      setSuccess('Seus dados pessoais foram exportados.')
     } catch (err) {
-      setConfirmDeleteAccount(false)
-      setError(humanizeError(err, 'Não foi possível excluir sua conta.'))
-      setBusy(false)
+      setError(humanizeError(err, 'Não foi possível exportar seus dados.'))
+    } finally {
+      setExportBusy(false)
     }
   }
 
@@ -343,6 +361,14 @@ export function Security() {
         title: 'Reconfigurar autenticador TOTP',
         description: 'Confirme sua senha atual para gerar um novo segredo TOTP.',
         confirmLabel: 'Continuar',
+      }
+    }
+    if (stepUpAction.kind === 'delete-account') {
+      return {
+        title: 'Excluir sua conta permanentemente',
+        description:
+          'Esta ação remove permanentemente seus dados pessoais e encerra todas as sessões. Confirme sua senha atual para prosseguir.',
+        confirmLabel: 'Excluir permanentemente',
       }
     }
     return {
@@ -744,17 +770,36 @@ export function Security() {
         </form>
       </section>
 
-      <section className="card space-y-3 border-red-200">
+      <section className="card space-y-3">
         <header>
-          <h2 className="text-base font-semibold text-red-700">Zona de perigo</h2>
+          <h2 className="text-base font-semibold">Privacidade e dados (LGPD)</h2>
           <p className="text-xs text-slate-500">
-            Exclui permanentemente sua conta, sessões e credenciais 2FA.
+            Baixe uma cópia estruturada em JSON dos seus dados de perfil, organizações, sessões e
+            passkeys.
           </p>
         </header>
         <button
           type="button"
-          onClick={() => setConfirmDeleteAccount(true)}
-          disabled={busy}
+          onClick={() => void handleExportMyData()}
+          disabled={exportBusy}
+          className="btn-ghost"
+        >
+          {exportBusy ? 'Exportando…' : 'Exportar meus dados (JSON)'}
+        </button>
+      </section>
+
+      <section className="card space-y-3 border-red-200">
+        <header>
+          <h2 className="text-base font-semibold text-red-700">Zona de perigo</h2>
+          <p className="text-xs text-slate-500">
+            Exclui permanentemente seus dados pessoais, sessões e credenciais 2FA (exige confirmação
+            de senha).
+          </p>
+        </header>
+        <button
+          type="button"
+          onClick={() => setStepUpAction({ kind: 'delete-account' })}
+          disabled={busy || stepUpBusy}
           className="btn-ghost text-red-600 ring-red-200 hover:bg-red-50"
         >
           Excluir minha conta
@@ -784,17 +829,6 @@ export function Security() {
         loading={revokeOthersMutation.isPending}
         onCancel={() => setConfirmRevokeOthers(false)}
         onConfirm={() => revokeOthersMutation.mutate()}
-      />
-
-      <ConfirmDialog
-        open={confirmDeleteAccount}
-        title="Excluir sua conta"
-        description="Tem certeza que deseja excluir sua conta permanentemente? Esta ação não pode ser desfeita."
-        confirmLabel="Excluir permanentemente"
-        destructive
-        loading={busy}
-        onCancel={() => setConfirmDeleteAccount(false)}
-        onConfirm={handleDeleteOwnAccount}
       />
     </main>
   )

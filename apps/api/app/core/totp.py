@@ -18,18 +18,23 @@ import string
 from typing import Any
 
 import pyotp
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 
 from app.core import auth_tokens
 from app.core.config import settings
+from app.core.crypto import fernet_for
 
 _SECRET_BYTES = 20  # 160 bits, padrão RFC 6238
 _RECOVERY_CODE_COUNT = 10
 
 
-def _fernet() -> Fernet:
+def _legacy_fernet() -> Fernet:
     digest = hashlib.sha256(settings.secret_key.encode()).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _fernet() -> MultiFernet:
+    return MultiFernet([fernet_for("totp"), _legacy_fernet()])
 
 
 def generate_secret() -> str:

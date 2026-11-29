@@ -38,6 +38,7 @@ import type {
   TotpSetupOut,
   TwoFactorStatusOut,
   TwoFactorVerifyIn,
+  UserDataExportOut,
   UserOut,
   UserUpdateIn,
 } from './types'
@@ -72,6 +73,7 @@ export const HealthApi = {
 
 export const UsersApi = {
   me: () => api.get<UserOut>('/api/v1/users/me'),
+  exportMe: () => api.get<UserDataExportOut>('/api/v1/users/me/export'),
   list: (limit = 50, offset = 0) =>
     api.get<UserOut[]>(`/api/v1/users?limit=${limit}&offset=${offset}`),
   update: (userId: string, body: UserUpdateIn) =>

@@ -19,11 +19,7 @@ async def test_abac_sql_pushdown_filters_users_by_role(db_session: AsyncSession)
     row1 = (
         (
             await db_session.execute(
-                text(
-                    "INSERT INTO users (email, password_hash, is_superuser) "
-                    "VALUES ('u1@example.com', :ph, FALSE) RETURNING id"
-                ),
-                {"ph": ph},
+                text("INSERT INTO users (is_superuser) VALUES (FALSE) RETURNING id")
             )
         )
         .mappings()
@@ -32,27 +28,33 @@ async def test_abac_sql_pushdown_filters_users_by_role(db_session: AsyncSession)
     row2 = (
         (
             await db_session.execute(
-                text(
-                    "INSERT INTO users (email, password_hash, is_superuser) "
-                    "VALUES ('u2@example.com', :ph, TRUE) RETURNING id"
-                ),
-                {"ph": ph},
+                text("INSERT INTO users (is_superuser) VALUES (TRUE) RETURNING id")
             )
         )
         .mappings()
         .first()
     )
-    await db_session.commit()
     assert row1 is not None and row2 is not None
     uid1: UUID = row1["id"]
     uid2: UUID = row2["id"]
 
+    await db_session.execute(
+        text(
+            "INSERT INTO user_pii (user_id, email, password_hash) "
+            "VALUES (:u1, 'u1@example.com', :ph), (:u2, 'u2@example.com', :ph)"
+        ),
+        {"u1": uid1, "u2": uid2, "ph": ph},
+    )
+    await db_session.commit()
+
     member = Actor(id=uid1, role=Role.MEMBER)
-    member_scope = to_sql(member, Action.READ, Resource.USER)
+    member_scope = to_sql(member, Action.READ, Resource.USER, alias="u")
     visible_to_member = (
         (
             await db_session.execute(
-                member_scope.apply("SELECT id FROM users WHERE __SCOPE__"),
+                member_scope.apply(
+                    "SELECT u.id FROM users u JOIN user_pii p ON p.user_id = u.id WHERE __SCOPE__"
+                ),
                 member_scope.params,
             )
         )
@@ -62,11 +64,14 @@ async def test_abac_sql_pushdown_filters_users_by_role(db_session: AsyncSession)
     assert visible_to_member == [uid1]
 
     admin = Actor(id=uid2, role=Role.ADMIN)
-    admin_scope = to_sql(admin, Action.READ, Resource.USER)
+    admin_scope = to_sql(admin, Action.READ, Resource.USER, alias="u")
     visible_to_admin = (
         (
             await db_session.execute(
-                admin_scope.apply("SELECT id FROM users WHERE __SCOPE__ ORDER BY email"),
+                admin_scope.apply(
+                    "SELECT u.id FROM users u JOIN user_pii p ON p.user_id = u.id "
+                    "WHERE __SCOPE__ ORDER BY p.email"
+                ),
                 admin_scope.params,
             )
         )

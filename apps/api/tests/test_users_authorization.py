@@ -1,17 +1,21 @@
-"""Rotas de users exigem superuser (AD-008: sem banco)."""
+"""Autorização, step-up auth e travas LGPD em rotas de users (AD-008: sem banco)."""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import pytest
+from fastapi import HTTPException
 from fastapi.dependencies.utils import get_dependant, request_params_to_args
 from fastapi.routing import APIRoute
+from starlette.responses import Response
 
+from app.api.deps import AuthenticatedUser, SessionContext
 from app.api.v1.endpoints.users import delete_user, router
 from app.permissions import Actor, PermissionDenied, Role
+from app.services import users as users_service
 from app.services.errors import NotFoundError
 
 
@@ -35,6 +39,10 @@ def test_list_users_declares_authz_dependency() -> None:
     assert _dependency_calls(_route("GET", ""))
 
 
+def test_export_me_declares_rate_limit_dependency() -> None:
+    assert _dependency_calls(_route("GET", "/me/export"))
+
+
 def test_enqueue_email_declares_authz_dependency() -> None:
     assert _dependency_calls(_route("POST", "/enqueue-email"))
 
@@ -45,8 +53,6 @@ def _path_param_result(value: str) -> tuple[Any, Any]:
 
 
 def test_delete_user_rejects_malformed_uuid_on_the_boundary() -> None:
-    # FastAPI converte os erros de validação de path param em 422 antes de
-    # chegar no handler (antes era cast do Postgres → 500).
     values, errors = _path_param_result("not-a-uuid")
     assert not values
     assert errors
@@ -61,38 +67,138 @@ def test_delete_user_accepts_uuid_path_param() -> None:
     assert values == {"user_id": user_id}
 
 
-def _fake_session(rowcount: int) -> Any:
-    async def execute(*args: Any, **kwargs: Any) -> Any:
-        return SimpleNamespace(rowcount=rowcount)
+class _FakeResult:
+    def __init__(self, row: dict[str, Any] | None = None, first_val: Any = None) -> None:
+        self._row = row
+        self._first_val = first_val
 
-    async def commit() -> None:
-        return None
+    def mappings(self) -> _FakeResult:
+        return self
 
-    return SimpleNamespace(execute=execute, commit=commit)
+    def first(self) -> Any:
+        return self._row if self._row is not None else self._first_val
+
+
+class _FakeSession:
+    def __init__(
+        self,
+        *,
+        user_row: dict[str, Any] | None = None,
+        shared_owner: Any = None,
+    ) -> None:
+        self._user_row = user_row
+        self._shared_owner = shared_owner
+        self.committed = False
+
+    async def execute(self, sql: Any, *_args: Any, **_kwargs: Any) -> _FakeResult:
+        sql_text = str(sql)
+        if "FROM users WHERE id = :id FOR UPDATE" in sql_text:
+            return _FakeResult(row=self._user_row)
+        if "FROM memberships m1" in sql_text:
+            return _FakeResult(first_val=self._shared_owner)
+        return _FakeResult()
+
+    async def commit(self) -> None:
+        self.committed = True
+
+
+def _ctx(user_id: UUID, *, reauth_at: datetime | None) -> SessionContext:
+    now = datetime.now(UTC)
+    auth_user = AuthenticatedUser(
+        id=user_id,
+        email="u@example.com",
+        password_hash="x",
+        full_name="User",
+        status="active",
+        is_active=True,
+        is_superuser=False,
+        email_verified_at=None,
+        totp_enabled=False,
+        totp_secret_enc=None,
+        totp_confirmed_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    return SessionContext(
+        user=auth_user,
+        session_id=UUID("00000000-0000-0000-0000-000000000099"),
+        token_hash="th",
+        reauth_at=reauth_at,
+    )
 
 
 async def test_delete_user_forbids_other_regular_user() -> None:
-    actor = Actor(id=UUID("00000000-0000-0000-0000-000000000001"), role=Role.MEMBER, is_active=True)
+    caller_id = UUID("00000000-0000-0000-0000-000000000001")
+    actor = Actor(id=caller_id, role=Role.MEMBER, is_active=True)
     with pytest.raises(PermissionDenied):
         await delete_user(
             UUID("00000000-0000-0000-0000-000000000002"),
+            _ctx(caller_id, reauth_at=None),
             actor,
-            _fake_session(rowcount=1),
+            _FakeSession(),  # type: ignore[arg-type]
+            Response(),
         )
 
 
-async def test_delete_user_returns_404_when_nothing_was_deleted() -> None:
-    actor = Actor(id=UUID("00000000-0000-0000-0000-000000000001"), role=Role.ADMIN, is_active=True)
+async def test_delete_user_returns_404_when_user_not_found() -> None:
+    admin_id = UUID("00000000-0000-0000-0000-000000000001")
+    actor = Actor(id=admin_id, role=Role.ADMIN, is_active=True)
     with pytest.raises(NotFoundError):
         await delete_user(
             UUID("00000000-0000-0000-0000-000000000002"),
+            _ctx(admin_id, reauth_at=None),
             actor,
-            _fake_session(rowcount=0),
+            _FakeSession(user_row=None),  # type: ignore[arg-type]
+            Response(),
         )
 
 
-async def test_delete_user_owner_succeeds() -> None:
+async def test_delete_own_user_requires_step_up_auth() -> None:
     user_id = UUID("00000000-0000-0000-0000-000000000001")
     actor = Actor(id=user_id, role=Role.MEMBER, is_active=True)
+    with pytest.raises(HTTPException) as exc:
+        await delete_user(
+            user_id,
+            _ctx(user_id, reauth_at=None),
+            actor,
+            _FakeSession(user_row={"id": user_id, "status": "active", "legal_hold_until": None}),  # type: ignore[arg-type]
+            Response(),
+        )
+    assert exc.value.status_code == 401
+    assert exc.value.detail == "reauthentication required"
 
-    assert await delete_user(user_id, actor, _fake_session(rowcount=1)) is None
+
+async def test_delete_user_blocks_active_legal_hold() -> None:
+    admin_id = UUID("00000000-0000-0000-0000-000000000001")
+    target_id = UUID("00000000-0000-0000-0000-000000000002")
+    actor = Actor(id=admin_id, role=Role.ADMIN, is_active=True)
+    session = _FakeSession(
+        user_row={
+            "id": target_id,
+            "status": "active",
+            "legal_hold_until": datetime.now(UTC) + timedelta(days=30),
+        }
+    )
+    with pytest.raises(HTTPException) as exc:
+        await users_service.delete_user(session, actor, target_id)  # type: ignore[arg-type]
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "account under legal hold"
+
+
+async def test_delete_user_owner_succeeds_with_recent_reauth() -> None:
+    user_id = UUID("00000000-0000-0000-0000-000000000001")
+    actor = Actor(id=user_id, role=Role.MEMBER, is_active=True)
+    session = _FakeSession(
+        user_row={"id": user_id, "status": "active", "legal_hold_until": None},
+    )
+    response = Response()
+
+    await delete_user(
+        user_id,
+        _ctx(user_id, reauth_at=datetime.now(UTC)),
+        actor,
+        session,  # type: ignore[arg-type]
+        response,
+    )
+    assert session.committed is True
+    assert "set-cookie" in response.headers

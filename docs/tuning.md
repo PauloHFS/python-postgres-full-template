@@ -130,7 +130,7 @@ Só a **API** usa o pooler, via DSN separada (`DATABASE_URL_POOLER`). Sem essa e
 
 **Depois de DDL** (migration aplicada por fora do pooler), emita `RECONNECT` no console admin do pgbouncer. Sem isso o pooler mantém o plano em cache e o próximo acesso falha com `cached plan must not change result type`.
 
-**A armadilha do `max_connections`**: o teto real não é o do app. Some **pooler** (`max_db_connections`) + **worker** (conexão persistente, fora do pooler) + **`migrate`** (one-shot, mas abre conexão) + acesso administrativo. Se `max_connections=100` e `max_db_connections=50`, sobram 50 para worker, migrate e psql — e o pg_cron/cleanup entra nessa conta também.
+**A armadilha do `max_connections`**: o teto real não é o do app. Some **pooler** (`max_db_connections`) + **worker** (conexão persistente, fora do pooler) + **`migrate`** (one-shot, mas abre conexão) + acesso administrativo. Se `max_connections=100` e `max_db_connections=50`, sobram 50 para worker, migrate e psql — e jobs periódicos de cleanup (worker Procrastinate / CLI) entram nessa conta também.
 
 ---
 

@@ -16,6 +16,7 @@ from app.api.deps import DB, CurrentSession, CurrentUser, verify_step_up
 from app.api.schemas import OkOut, StepUpIn
 from app.core import totp as totp_mod
 from app.core import webauthn as wa
+from app.core.audit import record_audit
 from app.core.logging import get_logger
 from app.core.ratelimit import rate_limit
 from app.core.security import (
@@ -140,7 +141,6 @@ async def totp_disable(
             """
             UPDATE users
                SET totp_enabled = FALSE,
-                   totp_secret_enc = NULL,
                    totp_confirmed_at = NULL
              WHERE id = :id
             """
@@ -148,8 +148,19 @@ async def totp_disable(
         {"id": user.id},
     )
     await session.execute(
+        text("UPDATE user_pii SET totp_secret_enc = NULL WHERE user_id = :id"),
+        {"id": user.id},
+    )
+    await session.execute(
         text("DELETE FROM totp_recovery_codes WHERE user_id = :uid"),
         {"uid": user.id},
+    )
+    await record_audit(
+        session,
+        entity_type="user",
+        entity_id=user.id,
+        action="user.totp_disabled",
+        actor_id=user.id,
     )
     await session.commit()
     logger.info("2fa.totp.disabled", user_id=str(user.id))
@@ -186,6 +197,13 @@ async def totp_regenerate_recovery_codes(
             ),
             {"uid": user.id, "h": totp_mod.hash_recovery_code(code)},
         )
+    await record_audit(
+        session,
+        entity_type="user",
+        entity_id=user.id,
+        action="user.totp_recovery_codes_regenerated",
+        actor_id=user.id,
+    )
     await session.commit()
     logger.info("2fa.totp.recovery_codes_regenerated", user_id=str(user.id))
     return TotpConfirmOut(enabled=True, recovery_codes=codes)
@@ -206,7 +224,7 @@ async def totp_setup(
     await session.execute(
         text(
             """
-            UPDATE users SET totp_secret_enc = :enc WHERE id = :id
+            UPDATE user_pii SET totp_secret_enc = :enc WHERE user_id = :id
             """
         ),
         {"enc": encrypted, "id": user.id},
@@ -246,6 +264,13 @@ async def totp_confirm(payload: TotpConfirmIn, user: CurrentUser, session: DB) -
             ),
             {"uid": user.id, "h": totp_mod.hash_recovery_code(code)},
         )
+    await record_audit(
+        session,
+        entity_type="user",
+        entity_id=user.id,
+        action="user.totp_enabled",
+        actor_id=user.id,
+    )
     await session.commit()
     logger.info("2fa.totp.confirmed", user_id=str(user.id))
     return TotpConfirmOut(enabled=True, recovery_codes=codes)
@@ -277,8 +302,10 @@ async def twofa_verify(
         (
             await session.execute(
                 text(
-                    "SELECT id, email, totp_secret_enc, totp_enabled, is_active "
-                    "FROM users WHERE id = :id"
+                    "SELECT u.id, p.email, p.totp_secret_enc, u.totp_enabled, u.is_active "
+                    "FROM users u "
+                    "JOIN user_pii p ON p.user_id = u.id "
+                    "WHERE u.id = :id AND u.status = 'active'"
                 ),
                 {"id": user_id},
             )
@@ -547,6 +574,13 @@ async def passkey_register_verify(
             "name": key_name,
         },
     )
+    await record_audit(
+        session,
+        entity_type="user",
+        entity_id=user.id,
+        action="user.passkey_added",
+        actor_id=user.id,
+    )
     await session.commit()
     logger.info("2fa.passkey.registered", user_id=str(user.id))
 
@@ -568,9 +602,17 @@ async def passkey_delete(passkey_id: UUID, ctx: CurrentSession, session: DB) -> 
             {"id": passkey_id, "uid": user.id},
         ),
     )
-    await session.commit()
     if not res.rowcount:
         raise HTTPException(404, "passkey not found")
+    await record_audit(
+        session,
+        entity_type="user",
+        entity_id=user.id,
+        action="user.passkey_removed",
+        actor_id=user.id,
+        metadata={"passkey_id": str(passkey_id)},
+    )
+    await session.commit()
     logger.info("2fa.passkey.deleted", user_id=str(user.id), passkey_id=str(passkey_id))
 
 
@@ -749,6 +791,7 @@ async def passkey_passwordless_verify(
                       FROM user_passkeys p
                       JOIN users u ON u.id = p.user_id
                      WHERE p.credential_id = :cid
+                       AND u.status = 'active'
                     """
                 ),
                 {"cid": credential_id},

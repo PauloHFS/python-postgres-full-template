@@ -15,10 +15,16 @@ from app.api.v1.endpoints import auth
 from app.core import ratelimit
 
 
-def test_build_account_key_normalizes_case() -> None:
-    assert ratelimit.build_account_key("login", "User@Example.COM") == (
-        "acct:login:user@example.com"
-    )
+def test_build_account_key_normalizes_and_hashes_email() -> None:
+    k1 = ratelimit.build_account_key("login", "User@Example.COM")
+    k2 = ratelimit.build_account_key("login", "  user@example.com ")
+    k3 = ratelimit.build_account_key("login", "other@example.com")
+
+    assert k1 == k2
+    assert k1 != k3
+    assert k1.startswith("acct:login:")
+    assert "user@example.com" not in k1.lower()
+    assert len(k1.removeprefix("acct:login:")) == 32
 
 
 async def test_enforce_account_limit_uses_existing_hit(
@@ -34,7 +40,11 @@ async def test_enforce_account_limit_uses_existing_hit(
 
     await ratelimit.enforce_account_limit("login", "A@B.com", limit=10, window_s=300)
 
-    assert calls == {"key": "acct:login:a@b.com", "limit": 10, "window_s": 300}
+    assert calls == {
+        "key": ratelimit.build_account_key("login", "a@b.com"),
+        "limit": 10,
+        "window_s": 300,
+    }
 
 
 async def test_enforce_account_limit_raises_429(monkeypatch: pytest.MonkeyPatch) -> None:

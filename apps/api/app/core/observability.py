@@ -38,7 +38,7 @@ from opentelemetry.sdk.trace.sampling import (
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.core.config import Settings, settings
-from app.core.logging import add_trace_context
+from app.core.logging import add_trace_context, redact_pii
 
 _tracer_provider: TracerProvider | None = None
 _meter_provider: MeterProvider | None = None
@@ -246,6 +246,7 @@ def build_otel_log_handler(logger_provider: Any, level: int) -> logging.Handler:
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
         cast("structlog.types.Processor", add_trace_context),
+        cast("structlog.types.Processor", redact_pii),
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,
     ]
@@ -364,8 +365,70 @@ def bind_trace_id_to_sentry_scope(trace_id: str | None) -> None:
         sentry_sdk.set_tag("trace_id", trace_id)
 
 
-def attach_trace_id_to_sentry(event: dict[str, Any], _hint: Any) -> dict[str, Any]:
-    """Anexa `trace_id` do span corrente como tag do evento no Rustrak/Sentry."""
+_SENTRY_SENSITIVE_KEYS = frozenset(
+    {
+        "authorization",
+        "cookie",
+        "cpf",
+        "current_password",
+        "email",
+        "new_password",
+        "password",
+        "pending_token",
+        "phone",
+        "secret",
+        "set-cookie",
+        "token",
+        "x-forwarded-for",
+        "x_forwarded_for",
+    }
+)
+
+
+def _scrub_sentry_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        mapping_val = cast("Mapping[Any, Any]", value)
+        cleaned: dict[str, Any] = {}
+        for k, v in mapping_val.items():
+            key_str = str(k)
+            if key_str.strip().lower() in _SENTRY_SENSITIVE_KEYS:
+                cleaned[key_str] = "[REDACTED]"
+            else:
+                cleaned[key_str] = _scrub_sentry_value(v)
+        return cleaned
+    if isinstance(value, list):
+        list_val = cast("list[Any]", value)
+        return [_scrub_sentry_value(item) for item in list_val]
+    return value
+
+
+def scrub_sentry_event(event: dict[str, Any], _hint: Any) -> dict[str, Any]:
+    """Remove PII/credenciais de eventos Sentry/Rustrak antes do envio."""
+    request_data = event.get("request")
+    if isinstance(request_data, Mapping):
+        req_clean: dict[str, Any] = dict(cast("Mapping[str, Any]", request_data))
+        for field in ("headers", "cookies", "data"):
+            if field in req_clean:
+                req_clean[field] = _scrub_sentry_value(req_clean[field])
+        event["request"] = req_clean
+
+    for field in ("extra", "contexts"):
+        if field in event and isinstance(event[field], Mapping):
+            event[field] = _scrub_sentry_value(event[field])
+
+    user_data = event.get("user")
+    if isinstance(user_data, Mapping):
+        user_clean: dict[str, Any] = dict(cast("Mapping[str, Any]", user_data))
+        user_clean.pop("email", None)
+        user_clean.pop("ip_address", None)
+        user_clean.pop("username", None)
+        event["user"] = user_clean
+    return event
+
+
+def attach_trace_id_to_sentry(event: dict[str, Any], hint: Any) -> dict[str, Any]:
+    """Anexa `trace_id` do span corrente como tag e sanitiza PII no Rustrak/Sentry."""
+    scrub_sentry_event(event, hint)
     trace_id = current_trace_id()
     if trace_id is not None:
         raw_tags = event.get("tags")
@@ -394,6 +457,7 @@ def setup_sentry() -> None:
             StarletteIntegration(),
             FastApiIntegration(),
         ],
+        send_default_pii=False,
         # Profiling: custa CPU, deixa off por padrão
         profiles_sample_rate=0.0,
         traces_sample_rate=settings.sentry_traces_sample_rate,

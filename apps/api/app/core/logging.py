@@ -8,12 +8,61 @@ from __future__ import annotations
 
 import logging
 import sys
-from typing import Any
+from collections.abc import Mapping, MutableMapping
+from typing import Any, cast
 
 import structlog
 from opentelemetry import trace
 
 from app.core.config import settings
+
+_SENSITIVE_LOG_KEYS = frozenset(
+    {
+        "authorization",
+        "body",
+        "cookie",
+        "cpf",
+        "current_password",
+        "email",
+        "html",
+        "new_password",
+        "password",
+        "password_hash",
+        "pending_token",
+        "phone",
+        "secret",
+        "set_cookie",
+        "set-cookie",
+        "text",
+        "token",
+        "totp_secret",
+        "totp_secret_enc",
+    }
+)
+
+
+def _redact_mapping(data: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned: dict[str, Any] = {}
+    for key, value in data.items():
+        if key.strip().lower() in _SENSITIVE_LOG_KEYS:
+            cleaned[key] = "[REDACTED]"
+        elif isinstance(value, Mapping):
+            cleaned[key] = _redact_mapping(cast(Mapping[str, Any], value))
+        else:
+            cleaned[key] = value
+    return cleaned
+
+
+def redact_pii(
+    _logger: Any, _method_name: str, event_dict: MutableMapping[str, Any]
+) -> MutableMapping[str, Any]:
+    """Processor structlog: redige chaves com PII/segredos sem tocar fingerprints (`*_fp`)."""
+    for key in list(event_dict.keys()):
+        if key.strip().lower() in _SENSITIVE_LOG_KEYS:
+            event_dict[key] = "[REDACTED]"
+        elif isinstance(event_dict[key], Mapping):
+            event_dict[key] = _redact_mapping(cast(Mapping[str, Any], event_dict[key]))
+    return event_dict
 
 
 def add_trace_context(
@@ -44,6 +93,7 @@ def _configure_logging() -> None:
         structlog.stdlib.add_log_level,
         structlog.stdlib.add_logger_name,
         add_trace_context,
+        redact_pii,
         timestamper,
         structlog.processors.StackInfoRenderer(),
         structlog.processors.format_exc_info,

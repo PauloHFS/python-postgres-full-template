@@ -59,6 +59,13 @@ O script de restore possui travas de segurança rigorosas: exige alvo explícito
 ./scripts/restore.sh caminho/do/arquivo.dump --db meu_db_destino --yes
 ```
 
+### C. Conformidade LGPD pós-restore (Tombstones de exclusão)
+Como os backups têm retenção curta (default 14 dias), após restaurar um dump anterior a um pedido de exclusão reaplique os tombstones de `erasure_logs` antes de reabrir o tráfego (ver [docs/lgpd.md](lgpd.md)):
+
+```bash
+python -m app.cli apply-erasures /var/backups/erasure-tombstones.json
+```
+
 ---
 
 Guia extraído do README. Índice e atalhos: [README](../README.md).

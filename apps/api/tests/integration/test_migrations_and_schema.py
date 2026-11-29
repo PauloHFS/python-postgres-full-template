@@ -31,6 +31,9 @@ async def test_core_tables_and_extensions_exist(db_session: AsyncSession) -> Non
     )
     assert {
         "users",
+        "user_pii",
+        "erasure_logs",
+        "audit_logs",
         "organizations",
         "memberships",
         "sessions",

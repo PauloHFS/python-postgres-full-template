@@ -110,12 +110,19 @@ python -m app.cli retry-dead-letter <id>
 python -m app.cli discard-dead-letter <id>
 ```
 
+### Auditoria e Tombstones LGPD (`audit_logs` / `erasure_logs`)
+```bash
+python -m app.cli list-audit-logs 50
+python -m app.cli export-erasure-tombstones /var/backups/erasure-tombstones.json
+python -m app.cli apply-erasures /var/backups/erasure-tombstones.json
+```
+
 ### Limpeza periódica (`cleanup`)
-Quando a extensão `pg_cron` está instalada no PostgreSQL, as limpezas rodam automaticamente dentro do banco. Em Postgres gerenciados sem `pg_cron`, agende diariamente:
+A limpeza roda automaticamente todo dia às 04:00 UTC via task periódica **`retention.cleanup`** no worker Procrastinate (`app/core/retention.py`). Para disparo manual ou em cron externo:
 ```bash
 python -m app.cli cleanup
 ```
-O comando remove linhas expiradas de `sessions`, `auth_tokens`, `rate_limits`, `job_rate_limits` e poda `procrastinate_jobs` finalizados (`succeeded`/`failed`/`aborted`) com mais de 30 dias.
+O comando remove linhas expiradas de `kv_cache`, `sessions`, `auth_tokens`, `rate_limits`, `job_rate_limits`, `totp_recovery_codes`, `dead_letters` (30d `pending` / 90d resolvidas) e poda `procrastinate_jobs` finalizados com mais de 7 dias. Ver [docs/lgpd.md](lgpd.md).
 
 ---
 

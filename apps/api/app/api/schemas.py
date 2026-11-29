@@ -74,3 +74,45 @@ class HealthResponse(BaseModel):
 
 class OkOut(BaseModel):
     ok: bool
+
+
+class UserExportProfileOut(BaseModel):
+    id: UUID
+    email: EmailStr
+    full_name: str | None
+    is_active: bool
+    email_verified_at: datetime | None
+    totp_enabled: bool
+    created_at: datetime
+
+
+class UserExportOrgOut(BaseModel):
+    org_id: UUID
+    name: str
+    slug: str
+    role: str
+    joined_at: datetime
+
+
+class UserExportSessionOut(BaseModel):
+    id: UUID
+    user_agent: str | None
+    ip: str | None
+    created_at: datetime
+    last_seen: datetime
+    expires_at: datetime
+
+
+class UserExportPasskeyOut(BaseModel):
+    id: UUID
+    name: str
+    created_at: datetime
+    last_used_at: datetime | None
+
+
+class UserDataExportOut(BaseModel):
+    exported_at: datetime
+    profile: UserExportProfileOut
+    organizations: list[UserExportOrgOut]
+    sessions: list[UserExportSessionOut]
+    passkeys: list[UserExportPasskeyOut]
