@@ -26,7 +26,7 @@ def test_uuid_ossp_is_not_required() -> None:
     assert "uuid_generate_v4" not in SOURCE
     assert 'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"' not in SOURCE
     assert "CREATE EXTENSION IF NOT EXISTS uuid-ossp" not in SOURCE
-    assert SOURCE.count("DEFAULT gen_random_uuid()") == 4
+    assert SOURCE.count("DEFAULT gen_random_uuid()") == 6
 
 
 def test_required_citext_is_still_created() -> None:

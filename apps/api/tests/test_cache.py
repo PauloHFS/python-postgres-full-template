@@ -5,7 +5,14 @@ import string
 from sqlalchemy import text
 
 from app.cli import gen_password
-from app.core.cache import DELETE_SQL, GET_SQL, UPSERT_SQL
+from app.core.cache import (
+    BUMP_ATTEMPTS_SQL,
+    DELETE_SQL,
+    GET_SQL,
+    POP_IF_CODE_MATCH_SQL,
+    POP_SQL,
+    UPSERT_SQL,
+)
 
 
 def test_get_sql_filters_expired_rows():
@@ -35,6 +42,16 @@ def test_upsert_sql_binds_value_despite_jsonb_cast():
 
 def test_delete_sql_is_simple():
     assert DELETE_SQL.strip() == "DELETE FROM kv_cache WHERE key = :key"
+
+
+def test_atomic_pop_sql_deletes_non_expired_and_returns():
+    assert "DELETE FROM kv_cache" in POP_SQL
+    assert "RETURNING value" in POP_SQL
+    assert "expires_at > :now" in POP_SQL
+    assert "DELETE FROM kv_cache" in POP_IF_CODE_MATCH_SQL
+    assert "value->>'code_hash' = :code_hash" in POP_IF_CODE_MATCH_SQL
+    assert "UPDATE kv_cache" in BUMP_ATTEMPTS_SQL
+    assert "RETURNING" in BUMP_ATTEMPTS_SQL
 
 
 def test_gen_password_length_and_alphabet():

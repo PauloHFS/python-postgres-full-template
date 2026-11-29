@@ -141,7 +141,7 @@ def register_task(
                 if accepts_trace_context
                 else {k: v for k, v in kwargs.items() if k != "trace_context"}
             )
-            tracer = trace.get_tracer("lean.worker")
+            tracer = trace.get_tracer("app.worker")
             with (
                 tracer.start_as_current_span(name, context=parent_ctx),
                 JobTimer(name) as timer,

@@ -21,7 +21,7 @@ import sys
 from collections.abc import Callable, Coroutine
 from typing import Any, cast
 
-from sqlalchemy import text
+from sqlalchemy import CursorResult, text
 
 from app.core.logging import get_logger
 from app.core.security import hash_password
@@ -30,6 +30,7 @@ from app.jobs.app import app as procrastinate_app
 from app.jobs.app import defer_job
 from app.jobs.tasks.email import send_email
 from app.main import app as fastapi_app
+from app.services.orgs import create_personal_org, first_org_for_user
 
 log = get_logger("cli")
 
@@ -74,8 +75,8 @@ async def _seed() -> None:
                 await session.execute(
                     text(
                         """
-                        INSERT INTO users (email, password_hash, full_name, is_superuser)
-                        VALUES (:e, :ph, :n, TRUE)
+                        INSERT INTO users (email, password_hash, full_name, is_superuser, email_verified_at)
+                        VALUES (:e, :ph, :n, TRUE, now())
                         RETURNING id, email, created_at
                         """
                     ),
@@ -89,6 +90,13 @@ async def _seed() -> None:
             .mappings()
             .first()
         )
+        if row is not None and await first_org_for_user(session, row["id"]) is None:
+            await create_personal_org(
+                session,
+                user_id=row["id"],
+                email=str(row["email"]),
+                full_name=_DEFAULT_SEED_NAME,
+            )
     if row is None:
         raise RuntimeError("INSERT de admin não retornou linha")
     print(f"admin criado: id={row['id']} email={row['email']}")
@@ -111,12 +119,13 @@ async def _create_user(
                     await session.execute(
                         text(
                             """
-                            INSERT INTO users (email, password_hash, full_name, is_superuser)
-                            VALUES (:e, :ph, :n, :su)
+                            INSERT INTO users (email, password_hash, full_name, is_superuser, email_verified_at)
+                            VALUES (:e, :ph, :n, :su, now())
                             ON CONFLICT (email) DO UPDATE
                               SET password_hash = EXCLUDED.password_hash,
                                   full_name = COALESCE(EXCLUDED.full_name, users.full_name),
-                                  is_superuser = users.is_superuser OR EXCLUDED.is_superuser
+                                  is_superuser = users.is_superuser OR EXCLUDED.is_superuser,
+                                  email_verified_at = COALESCE(users.email_verified_at, now())
                             RETURNING id, email, full_name, is_superuser
                             """
                         ),
@@ -126,6 +135,13 @@ async def _create_user(
                 .mappings()
                 .first()
             )
+            if row is not None and await first_org_for_user(session, row["id"]) is None:
+                await create_personal_org(
+                    session,
+                    user_id=row["id"],
+                    email=str(row["email"]),
+                    full_name=row["full_name"],
+                )
         if row is None:
             raise RuntimeError("INSERT de usuário não retornou linha")
         print(f"ok: id={row['id']} email={row['email']} superuser={row['is_superuser']}")
@@ -343,6 +359,70 @@ async def cmd_db_status(_args: list[str]) -> int:
     return 0
 
 
+_CLEANUP_QUERIES: tuple[tuple[str, str], ...] = (
+    (
+        "kv_cache",
+        "DELETE FROM kv_cache WHERE expires_at IS NOT NULL AND expires_at < now() - interval '1 day'",
+    ),
+    (
+        "auth_tokens",
+        "DELETE FROM auth_tokens WHERE expires_at < now() - interval '1 hour'",
+    ),
+    (
+        "rate_limits",
+        "DELETE FROM rate_limits WHERE window_start < now() - interval '1 day'",
+    ),
+    (
+        "job_rate_limits",
+        "DELETE FROM job_rate_limits WHERE window_start < now() - interval '1 day'",
+    ),
+    (
+        "dead_letters",
+        "DELETE FROM dead_letters WHERE status != 'pending' AND created_at < now() - interval '90 days'",
+    ),
+    (
+        "totp_recovery_codes",
+        "DELETE FROM totp_recovery_codes WHERE used_at IS NOT NULL AND used_at < now() - interval '90 days'",
+    ),
+    (
+        "sessions",
+        "DELETE FROM sessions WHERE expires_at < now() - interval '7 days'",
+    ),
+    (
+        "procrastinate_jobs",
+        """
+        DELETE FROM procrastinate_jobs j
+         WHERE j.status IN ('succeeded', 'aborted')
+           AND (j.scheduled_at IS NULL OR j.scheduled_at < now() - interval '30 days')
+           AND NOT EXISTS (
+               SELECT 1
+                 FROM procrastinate_events e
+                WHERE e.job_id = j.id
+                  AND e.at >= now() - interval '30 days'
+           )
+        """,
+    ),
+)
+
+
+async def run_cleanup() -> dict[str, int]:
+    """Executa limpeza periódica de dados expirados (alternativa ao pg_cron)."""
+    removed: dict[str, int] = {}
+    async with SessionLocal() as session, session.begin():
+        for label, sql in _CLEANUP_QUERIES:
+            res = cast(CursorResult[Any], await session.execute(text(sql)))
+            removed[label] = int(res.rowcount or 0)
+    log.info("cli.cleanup", **removed)
+    for label, count in removed.items():
+        print(f"{label}: {count} removido(s)")
+    return removed
+
+
+async def cmd_cleanup(_args: list[str]) -> int:
+    await run_cleanup()
+    return 0
+
+
 async def cmd_seed(_args: list[str]) -> int:
     await _seed()
     return 0
@@ -358,6 +438,7 @@ _REGISTRY: dict[str, AsyncCmd] = {
     "retry-dead-letter": cmd_retry_dead_letter,
     "discard-dead-letter": cmd_discard_dead_letter,
     "db-status": cmd_db_status,
+    "cleanup": cmd_cleanup,
 }
 
 
@@ -376,6 +457,7 @@ def usage() -> None:
         "  python -m app.cli retry-dead-letter <id>\n"
         "  python -m app.cli discard-dead-letter <id>\n"
         "  python -m app.cli db-status\n"
+        "  python -m app.cli cleanup\n"
     )
 
 

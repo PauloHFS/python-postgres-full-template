@@ -29,7 +29,7 @@ def test_provisioning_uri_is_otpauth():
     uri = totp_mod.provisioning_uri("SECRET", "user@example.com")
     assert uri.startswith("otpauth://totp/")
     assert "user%40example.com" in uri or "user@example.com" in uri
-    assert "Lean%20Monorepo" in uri or "Lean+Monorepo" in uri or "Lean Monorepo" in uri
+    assert "Python%20Postgres%20App" in uri or "Python+Postgres+App" in uri
 
 
 def test_verify_totp_accepts_current_code():

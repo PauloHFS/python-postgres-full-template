@@ -15,8 +15,19 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from app.permissions.conditions import ALWAYS, Cond, actor, eq, ne, res
-from app.permissions.types import Action, Resource, Role
+from app.permissions.conditions import (
+    ALWAYS,
+    Cond,
+    actor,
+    all_of,
+    any_of,
+    eq,
+    lit,
+    ne,
+    not_,
+    res,
+)
+from app.permissions.types import Action, OrgRole, Resource, Role
 
 
 class Rule(BaseModel):
@@ -36,7 +47,17 @@ class Rule(BaseModel):
 
 _ADMIN = frozenset({Role.ADMIN})
 _MEMBER = frozenset({Role.MEMBER})
+_ALL_ROLES = frozenset({Role.ADMIN, Role.MEMBER})
 _IS_SELF = eq(res("id"), actor("id"))
+
+# Multi-tenancy: exige org ativa no ator (`org_id != None`) e pertencente à mesma org.
+_HAS_ACTIVE_ORG = not_(eq(actor("org_id"), lit(None)))
+_SAME_ORG = all_of(_HAS_ACTIVE_ORG, eq(res("org_id"), actor("org_id")))
+_IS_ORG_OWNER = eq(actor("org_role"), lit(OrgRole.OWNER.value))
+_IS_ORG_ADMIN_OR_OWNER = any_of(
+    eq(actor("org_role"), lit(OrgRole.OWNER.value)),
+    eq(actor("org_role"), lit(OrgRole.ADMIN.value)),
+)
 
 RULES: tuple[Rule, ...] = (
     # --- user -------------------------------------------------------------
@@ -70,6 +91,48 @@ RULES: tuple[Rule, ...] = (
     ),
     # --- email (disparo de job) -------------------------------------------
     Rule(resource=Resource.EMAIL, action=Action.CREATE, roles=_ADMIN),
+    # --- organization (multi-tenant) --------------------------------------
+    Rule(resource=Resource.ORGANIZATION, action=Action.LIST, roles=_ALL_ROLES),
+    Rule(resource=Resource.ORGANIZATION, action=Action.CREATE, roles=_ALL_ROLES),
+    Rule(resource=Resource.ORGANIZATION, action=Action.READ, roles=_ALL_ROLES, when=_SAME_ORG),
+    Rule(
+        resource=Resource.ORGANIZATION,
+        action=Action.UPDATE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+        fields=frozenset({"name", "slug"}),
+    ),
+    Rule(
+        resource=Resource.ORGANIZATION,
+        action=Action.DELETE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_OWNER),
+    ),
+    # --- membership (membros da organização ativa) ------------------------
+    Rule(resource=Resource.MEMBERSHIP, action=Action.LIST, roles=_ALL_ROLES, when=_SAME_ORG),
+    Rule(resource=Resource.MEMBERSHIP, action=Action.READ, roles=_ALL_ROLES, when=_SAME_ORG),
+    Rule(
+        resource=Resource.MEMBERSHIP,
+        action=Action.CREATE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+    ),
+    Rule(
+        resource=Resource.MEMBERSHIP,
+        action=Action.UPDATE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+        fields=frozenset({"role"}),
+    ),
+    Rule(
+        resource=Resource.MEMBERSHIP,
+        action=Action.DELETE,
+        roles=_ALL_ROLES,
+        when=any_of(
+            all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+            all_of(_SAME_ORG, eq(res("user_id"), actor("id"))),
+        ),
+    ),
 )
 
 
@@ -93,4 +156,14 @@ RESOURCE_COLUMNS: dict[Resource, dict[str, Column]] = {
         "is_superuser": Column("is_superuser", "boolean"),
     },
     Resource.EMAIL: {},
+    Resource.ORGANIZATION: {
+        "id": Column("id", "uuid"),
+        "org_id": Column("id", "uuid"),
+    },
+    Resource.MEMBERSHIP: {
+        "id": Column("id", "uuid"),
+        "org_id": Column("org_id", "uuid"),
+        "user_id": Column("user_id", "uuid"),
+        "role": Column("role", "text"),
+    },
 }

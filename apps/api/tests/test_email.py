@@ -1,21 +1,25 @@
 """Tests do módulo email (sem rede)."""
 
+from __future__ import annotations
+
 import pytest
 
+from app.core.config import get_settings
 from app.core.email import EmailMessage, SmtpProvider, get_provider
 
 
 def setup_function(_) -> None:
-    """Cada teste começa com cache limpo (EMAIL_LOG_ONLY ou envs não vazam)."""
+    """Cada teste começa com caches limpos (envs não vazam entre testes)."""
+    get_settings.cache_clear()
     get_provider.cache_clear()
 
 
 def teardown_function(_) -> None:
+    get_settings.cache_clear()
     get_provider.cache_clear()
 
 
 def test_default_provider_is_smtp(monkeypatch: pytest.MonkeyPatch) -> None:
-    # O .env de dev pode setar SMTP_HOST/SMTP_PORT; o default do provider é fixo.
     monkeypatch.delenv("SMTP_HOST", raising=False)
     monkeypatch.delenv("SMTP_PORT", raising=False)
     p = get_provider()

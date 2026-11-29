@@ -23,14 +23,22 @@ Por que SMTP-only? Um único código, um único caminho de erro, todos os proved
 
 from __future__ import annotations
 
-import os
+import hashlib
 from dataclasses import dataclass
 from email.message import EmailMessage as PyEmailMessage
 from functools import lru_cache
 
 import aiosmtplib
 
+from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
+
+
+def _recipient_fingerprints(recipients: list[str]) -> list[str]:
+    """sha256 curto por destinatário — nunca loga e-mail cru nem assunto (PII/OTP)."""
+    return [
+        hashlib.sha256(addr.strip().lower().encode("utf-8")).hexdigest()[:12] for addr in recipients
+    ]
 
 
 @dataclass(slots=True)
@@ -73,8 +81,8 @@ class SmtpProvider:
         if self.log_only:
             self._log.info(
                 "email (log-only)",
-                to=recipients,
-                subject=msg.subject,
+                recipient_count=len(recipients),
+                recipients_fp=_recipient_fingerprints(recipients),
                 host=self.host,
                 text_len=len(msg.text or ""),
                 html_len=len(msg.html or ""),
@@ -104,25 +112,29 @@ class SmtpProvider:
 
         self._log.info(
             "email enviado",
-            to=recipients,
-            subject=msg.subject,
+            recipient_count=len(recipients),
+            recipients_fp=_recipient_fingerprints(recipients),
             host=self.host,
+        )
+
+    @classmethod
+    def from_settings(cls, cfg: Settings) -> SmtpProvider:
+        return cls(
+            host=cfg.smtp_host,
+            port=cfg.smtp_port,
+            from_email=cfg.email_from,
+            username=cfg.smtp_username,
+            password=cfg.smtp_password,
+            use_ssl=cfg.smtp_ssl,
+            starttls=cfg.smtp_starttls,
+            log_only=cfg.email_log_only,
         )
 
 
 @lru_cache(maxsize=1)
 def get_provider() -> SmtpProvider:
     """SMTP é default. Qualquer coisa SMTP-relay (Mailpit, Resend, SES, ...) funciona."""
-    return SmtpProvider(
-        host=os.environ.get("SMTP_HOST", "localhost"),
-        port=int(os.environ.get("SMTP_PORT", "1025")),
-        from_email=os.environ.get("EMAIL_FROM", "noreply@example.com"),
-        username=os.environ.get("SMTP_USERNAME"),
-        password=os.environ.get("SMTP_PASSWORD"),
-        use_ssl=os.environ.get("SMTP_SSL", "false").lower() == "true",
-        starttls=os.environ.get("SMTP_STARTTLS", "false").lower() == "true",
-        log_only=os.environ.get("EMAIL_LOG_ONLY", "false").lower() == "true",
-    )
+    return SmtpProvider.from_settings(get_settings())
 
 
 async def send_email(

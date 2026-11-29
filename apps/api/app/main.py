@@ -22,7 +22,11 @@ from app.api.v1 import api_router
 from app.core.config import settings
 from app.core.jobs import JobRateLimitExceeded
 from app.core.logging import get_logger
-from app.core.middleware import SecurityHeadersMiddleware, TraceIdMiddleware
+from app.core.middleware import (
+    CsrfOriginMiddleware,
+    SecurityHeadersMiddleware,
+    TraceIdMiddleware,
+)
 from app.core.observability import (
     current_trace_id,
     setup_observability,
@@ -89,6 +93,7 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["X-Trace-Id"],
 )
+app.add_middleware(CsrfOriginMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 
 

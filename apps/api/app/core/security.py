@@ -10,6 +10,7 @@ Decisões:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -49,6 +50,16 @@ def verify_password(plain: str, hashed: str) -> bool:
         return False
 
 
+async def hash_password_async(plain: str) -> str:
+    """Executa bcrypt fora do event loop (CPU-bound ~100-200ms)."""
+    return await asyncio.to_thread(hash_password, plain)
+
+
+async def verify_password_async(plain: str, hashed: str) -> bool:
+    """Executa verificação bcrypt fora do event loop."""
+    return await asyncio.to_thread(verify_password, plain, hashed)
+
+
 # --- Session tokens (opaque, não-JWT) ----------------------------------------
 def generate_session_token() -> str:
     """Token cru que vai no cookie."""
@@ -72,7 +83,7 @@ def session_expiry(now: datetime | None = None) -> datetime:
 # --- Cookie helpers ----------------------------------------------------------
 def cookie_attrs() -> dict[str, Any]:
     return {
-        "key": settings.session_cookie_name,
+        "key": settings.effective_session_cookie_name,
         "httponly": True,
         "secure": settings.cookie_secure,
         "samesite": settings.cookie_samesite,
@@ -88,7 +99,7 @@ def _cookie_delete_attrs() -> dict[str, Any]:
     `max_age` aqui estoura `TypeError`.
     """
     return {
-        "key": settings.session_cookie_name,
+        "key": settings.effective_session_cookie_name,
         "httponly": True,
         "secure": settings.cookie_secure,
         "samesite": settings.cookie_samesite,

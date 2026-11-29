@@ -6,10 +6,37 @@ gera um OpenAPI limpo e tipos TS coerentes no front.
 
 from __future__ import annotations
 
-from typing import Literal
+from datetime import datetime
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, model_validator
+
+from app.core.config import settings
+
+
+def _max_72_utf8_bytes(value: str) -> str:
+    """bcrypt só considera 72 bytes; rejeitar aqui evita truncamento silencioso."""
+    if len(value.encode("utf-8")) > 72:
+        raise ValueError("senha deve ter no máximo 72 bytes UTF-8")
+    return value
+
+
+# min_length vem de settings (não hardcode) para não divergir de hash_password;
+# max_length=72 em caracteres é o teto do bcrypt, e o AfterValidator garante o
+# teto em BYTES (um caractere multibyte pode ocupar mais de um byte).
+# Settings valida password_min_length <= 72 no boot (fail-fast).
+Password = Annotated[
+    str,
+    Field(min_length=settings.password_min_length, max_length=72),
+    AfterValidator(_max_72_utf8_bytes),
+]
+
+
+class StepUpIn(BaseModel):
+    """Confirmação de senha para operações sensíveis (step-up auth)."""
+
+    current_password: Password
 
 
 class UserOut(BaseModel):
@@ -20,6 +47,8 @@ class UserOut(BaseModel):
     full_name: str | None
     is_active: bool
     is_superuser: bool
+    email_verified_at: datetime | None = None
+    active_org_id: UUID | None = None
 
 
 class UserUpdateIn(BaseModel):

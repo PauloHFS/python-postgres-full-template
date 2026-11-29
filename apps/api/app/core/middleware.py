@@ -1,26 +1,22 @@
-"""Middleware de cabeçalhos de segurança.
+"""Middlewares ASGI puros de segurança, CSRF e correlação de trace.
 
-Adiciona um conjunto mínimo e sensato de headers em toda resposta.
-HSTS e CSP só entram em produção: não fazem sentido em HTTP local e o CSP
-quebraria o HMR/inline styles do Vite. A CSP é estática (sem nonce), o que
-basta para um template; sobrescreva `CSP_POLICY` se o app precisar de mais.
+Implementados diretamente sobre a interface ASGI (`scope`, `receive`, `send`)
+para evitar o overhead e as armadilhas de `BaseHTTPMiddleware` (buffering de
+streaming/SSE e perda de `contextvars`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import json
 from functools import lru_cache
-from typing import Any
 from urllib.parse import urlsplit
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import settings
 from app.core.observability import bind_trace_id_to_sentry_scope, current_trace_id
 
-# Valores que valem para a maioria dos apps web.
-# Override no seu app se precisar de algo mais permissivo.
 _HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -28,7 +24,6 @@ _HEADERS: dict[str, str] = {
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 }
 
-# Constante única para o app sobrescrever sem mexer no middleware.
 CSP_POLICY = (
     "default-src 'self'; "
     "script-src 'self'; "
@@ -43,6 +38,7 @@ CSP_POLICY = (
 )
 
 _HSTS = "max-age=31536000; includeSubDomains"
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 def _origin_from_url(raw_url: str | None) -> str | None:
@@ -81,47 +77,138 @@ def build_csp_policy(
     return CSP_POLICY.replace("connect-src 'self'", f"connect-src 'self' {' '.join(extras)}", 1)
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    async def dispatch(
-        self,
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Any]],
-    ) -> Any:
-        response = await call_next(request)
-        for k, v in _HEADERS.items():
-            response.headers.setdefault(k, v)
-        if settings.is_prod:
-            response.headers.setdefault("Strict-Transport-Security", _HSTS)
-            csp = build_csp_policy(
-                getattr(settings, "csp_connect_src", None),
-                getattr(settings, "sentry_dsn", None),
-            )
-            response.headers.setdefault("Content-Security-Policy", csp)
-        if request.url.path.startswith("/assets/") and response.status_code == 200:
-            response.headers.setdefault(
-                "Cache-Control",
-                "public, max-age=31536000, immutable",
-            )
-        return response
+async def _send_forbidden(send: Send, detail: str) -> None:
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 403,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
 
 
-class TraceIdMiddleware(BaseHTTPMiddleware):
+def _allowed_csrf_origins(scope: Scope, headers: Headers) -> set[str]:
+    allowed: set[str] = set()
+    configured = _origin_from_url(settings.web_origin)
+    if configured:
+        allowed.add(configured)
+    if not settings.is_prod:
+        host = headers.get("host")
+        scheme = str(scope.get("scheme", "http"))
+        if host:
+            allowed.add(f"{scheme}://{host}")
+    return allowed
+
+
+class CsrfOriginMiddleware:
+    """Defesa em profundidade contra CSRF via validação de `Origin`/`Sec-Fetch-Site`/`Referer`.
+
+    Complementa `SameSite=Lax` bloqueando requisições mutáveis vindas de origens
+    estrangeiras ou outros subdomínios (`same-site` ≠ `same-origin`).
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", ""))
+        if method not in _UNSAFE_METHODS or not path.startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        allowed = _allowed_csrf_origins(scope, headers)
+
+        origin = headers.get("origin")
+        if origin is not None:
+            parsed_origin = _origin_from_url(origin)
+            if parsed_origin is None or parsed_origin not in allowed:
+                await _send_forbidden(send, "csrf origin mismatch")
+                return
+        else:
+            sec_fetch_site = headers.get("sec-fetch-site")
+            if sec_fetch_site is not None and sec_fetch_site.lower() not in {"same-origin", "none"}:
+                await _send_forbidden(send, "csrf cross-site request blocked")
+                return
+
+            referer = headers.get("referer")
+            if referer is not None:
+                parsed_ref = _origin_from_url(referer)
+                if parsed_ref is None or parsed_ref not in allowed:
+                    await _send_forbidden(send, "csrf referer mismatch")
+                    return
+
+        await self.app(scope, receive, send)
+
+
+class SecurityHeadersMiddleware:
+    """Aplica headers de segurança (e HSTS/CSP somente em produção)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for k, v in _HEADERS.items():
+                    headers.setdefault(k, v)
+                if settings.is_prod:
+                    headers.setdefault("Strict-Transport-Security", _HSTS)
+                    csp = build_csp_policy(
+                        getattr(settings, "csp_connect_src", None),
+                        getattr(settings, "sentry_dsn", None),
+                    )
+                    headers.setdefault("Content-Security-Policy", csp)
+                if path.startswith("/assets/") and message.get("status") == 200:
+                    headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+class TraceIdMiddleware:
     """Expõe o trace id corrente para o cliente (`X-Trace-Id`) e para handlers/Sentry."""
 
-    async def dispatch(
-        self,
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Any]],
-    ) -> Any:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
         trace_id = current_trace_id()
         if trace_id is not None:
             # Preserva para exception handlers externos (ex.: 500) e escopo Sentry
             # antes que o span OTel encerre no unwind de exceções.
-            request.state.trace_id = trace_id
+            state = scope.setdefault("state", {})
+            if isinstance(state, dict):
+                state["trace_id"] = trace_id
             bind_trace_id_to_sentry_scope(trace_id)
 
-        response = await call_next(request)
-        final_trace_id = trace_id or current_trace_id()
-        if final_trace_id is not None:
-            response.headers.setdefault("X-Trace-Id", final_trace_id)
-        return response
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                final_trace_id = trace_id or current_trace_id()
+                if final_trace_id is not None:
+                    headers = MutableHeaders(scope=message)
+                    headers.setdefault("X-Trace-Id", final_trace_id)
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)

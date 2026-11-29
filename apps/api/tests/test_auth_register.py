@@ -45,12 +45,18 @@ def _payload() -> RegisterIn:
 
 @pytest.fixture(autouse=True)
 def _no_account_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """O throttle por conta abre sessão própria no Postgres — stub para manter o teste sem DB."""
+    """Stubs de DB/fila para manter o teste de registro unitário (sem Postgres)."""
+    org_id = uuid4()
 
     async def _noop(*_args: Any, **_kwargs: Any) -> None:
         return None
 
+    async def _personal_org(*_args: Any, **_kwargs: Any) -> Any:
+        return org_id
+
     monkeypatch.setattr(auth_endpoints, "enforce_account_limit", _noop)
+    monkeypatch.setattr(auth_endpoints, "create_personal_org", _personal_org)
+    monkeypatch.setattr(auth_endpoints, "_issue_email_verification", _noop)
 
 
 async def test_register_returns_userout() -> None:
@@ -61,6 +67,7 @@ async def test_register_returns_userout() -> None:
         "full_name": "A",
         "is_active": True,
         "is_superuser": False,
+        "email_verified_at": None,
     }
     session = _Session(row=row)
 

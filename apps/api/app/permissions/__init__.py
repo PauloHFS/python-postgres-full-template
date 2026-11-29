@@ -15,11 +15,12 @@ from app.permissions.engine import (
 )
 from app.permissions.manifest import PolicyOut, export_policy
 from app.permissions.sql import SqlFilter, to_sql
-from app.permissions.types import Action, Actor, Resource, Role, actor_from_user
+from app.permissions.types import Action, Actor, OrgRole, Resource, Role, actor_from_user
 
 __all__ = [
     "Action",
     "Actor",
+    "OrgRole",
     "PermissionDenied",
     "PolicyOut",
     "Resource",

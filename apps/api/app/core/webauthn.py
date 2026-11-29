@@ -32,8 +32,6 @@ from webauthn.helpers.structs import (
 
 from app.core.config import settings
 
-_RP_NAME = "Lean Monorepo"
-
 
 def rp_id_from_origin() -> str:
     """Extrai o host (sem porta, scheme) do web_origin."""
@@ -51,7 +49,7 @@ def registration_options(
     """Gera opções para `navigator.credentials.create()`. Devolve (options_dict, challenge_b64)."""
     options = generate_registration_options(
         rp_id=rp_id_from_origin(),
-        rp_name=_RP_NAME,
+        rp_name=settings.app_name,
         user_id=uuid.UUID(user_id).bytes,
         user_name=user_email,
         user_display_name=user_email,

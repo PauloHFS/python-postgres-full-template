@@ -93,7 +93,7 @@ COPY --from=build-web --chown=app:app /web/dist /app/apps/web/dist
 WORKDIR /app
 USER app
 
-# Porta interna do container (o Coolify usa o domínio com o sufixo :8000).
+# Porta interna do container (proxy reverso / balanceador fala com :8000).
 # Não publica nada no host: a publicação é do Compose, não da imagem.
 EXPOSE 8000
 

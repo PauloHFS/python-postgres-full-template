@@ -10,6 +10,7 @@ import pytest
 from app.permissions import (
     Action,
     Actor,
+    OrgRole,
     PermissionDenied,
     Resource,
     Role,
@@ -93,3 +94,33 @@ def test_sql_pushdown_generation() -> None:
 
     admin_filter = to_sql(admin, Action.READ, Resource.USER)
     assert admin_filter.clause == "TRUE"
+
+
+def test_multitenant_org_and_membership_permissions() -> None:
+    org_id = uuid4()
+    other_org_id = uuid4()
+    uid = uuid4()
+
+    owner = Actor(id=uid, role=Role.MEMBER, org_id=org_id, org_role=OrgRole.OWNER)
+    member = Actor(id=uid, role=Role.MEMBER, org_id=org_id, org_role=OrgRole.MEMBER)
+    no_org = Actor(id=uid, role=Role.MEMBER, org_id=None, org_role=None)
+
+    assert can(owner, Action.DELETE, Resource.ORGANIZATION, {"org_id": org_id})
+    assert not can(member, Action.DELETE, Resource.ORGANIZATION, {"org_id": org_id})
+    assert not can(owner, Action.READ, Resource.ORGANIZATION, {"org_id": other_org_id})
+    assert not can(no_org, Action.READ, Resource.ORGANIZATION, {"org_id": org_id})
+
+    assert can(owner, Action.CREATE, Resource.MEMBERSHIP, {"org_id": org_id})
+    assert not can(member, Action.CREATE, Resource.MEMBERSHIP, {"org_id": org_id})
+    # Membro comum pode sair da própria org (deletar própria membership), mas não remover outro.
+    assert can(member, Action.DELETE, Resource.MEMBERSHIP, {"org_id": org_id, "user_id": uid})
+    assert not can(
+        member, Action.DELETE, Resource.MEMBERSHIP, {"org_id": org_id, "user_id": uuid4()}
+    )
+
+    sql_scope = to_sql(member, Action.READ, Resource.MEMBERSHIP)
+    assert "org_id = CAST(:perm_" in sql_scope.clause
+    assert str(org_id) in sql_scope.params.values()
+
+    no_org_scope = to_sql(no_org, Action.READ, Resource.MEMBERSHIP)
+    assert no_org_scope.clause == "FALSE"

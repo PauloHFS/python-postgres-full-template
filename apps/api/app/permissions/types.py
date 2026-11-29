@@ -20,6 +20,12 @@ class Role(StrEnum):
     MEMBER = "member"
 
 
+class OrgRole(StrEnum):
+    OWNER = "owner"
+    ADMIN = "admin"
+    MEMBER = "member"
+
+
 class Action(StrEnum):
     CREATE = "create"
     READ = "read"
@@ -31,31 +37,47 @@ class Action(StrEnum):
 class Resource(StrEnum):
     USER = "user"
     EMAIL = "email"
+    ORGANIZATION = "organization"
+    MEMBERSHIP = "membership"
 
 
 @dataclass(frozen=True, slots=True)
 class Actor:
-    """Quem está agindo. Atributos expostos às regras: `id`, `role`, `is_active`."""
+    """Quem está agindo. Atributos expostos às regras: `id`, `role`, `is_active`, `org_id`, `org_role`."""
 
     id: UUID
     role: Role
     is_active: bool = True
+    org_id: UUID | None = None
+    org_role: OrgRole | None = None
 
     def attrs(self) -> dict[str, Scalar]:
-        return {"id": str(self.id), "role": self.role.value, "is_active": self.is_active}
+        return {
+            "id": str(self.id),
+            "role": self.role.value,
+            "is_active": self.is_active,
+            "org_id": str(self.org_id) if self.org_id is not None else None,
+            "org_role": self.org_role.value if self.org_role is not None else None,
+        }
 
 
-def actor_from_user(user: Any) -> Actor:
-    """Papel derivado de `users.is_superuser` (admin | member).
-
-    Para ganhar papéis novos (manager, guest…): coluna `role` + migration, um
-    valor novo em `Role` e as regras em `rules.py` — nada mais muda.
-    """
+def actor_from_user(
+    user: Any,
+    *,
+    org_id: UUID | None = None,
+    org_role: OrgRole | str | None = None,
+) -> Actor:
+    """Papel global derivado de `users.is_superuser` + papel da organização ativa."""
     uid = user.id
     is_super = bool(getattr(user, "is_superuser", False))
     is_act = bool(getattr(user, "is_active", True))
+    resolved_org_role = (
+        org_role if isinstance(org_role, OrgRole) or org_role is None else OrgRole(org_role)
+    )
     return Actor(
         id=cast(UUID, uid),
         role=Role.ADMIN if is_super else Role.MEMBER,
         is_active=is_act,
+        org_id=org_id,
+        org_role=resolved_org_role,
     )

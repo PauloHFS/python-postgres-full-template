@@ -14,12 +14,14 @@ from pydantic import BaseModel
 
 from app.permissions.conditions import Cond
 from app.permissions.rules import RULES
-from app.permissions.types import Action, Actor, Resource, Role
+from app.permissions.types import Action, Actor, OrgRole, Resource, Role
 
 
 class ActorOut(BaseModel):
     id: UUID
     role: Role
+    org_id: UUID | None = None
+    org_role: OrgRole | None = None
 
 
 class RuleOut(BaseModel):
@@ -49,4 +51,12 @@ def export_policy(actor: Actor) -> PolicyOut:
         if actor.is_active
         else []
     )
-    return PolicyOut(actor=ActorOut(id=actor.id, role=actor.role), rules=rules)
+    return PolicyOut(
+        actor=ActorOut(
+            id=actor.id,
+            role=actor.role,
+            org_id=actor.org_id,
+            org_role=actor.org_role,
+        ),
+        rules=rules,
+    )

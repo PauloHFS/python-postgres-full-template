@@ -34,26 +34,34 @@ from app.permissions.conditions import (
 )
 from app.permissions.engine import allowed_fields, authorize, can, can_class
 from app.permissions.manifest import export_policy
-from app.permissions.types import Action, Actor, Resource, Role
+from app.permissions.types import Action, Actor, OrgRole, Resource, Role
 
 ADMIN_ID = UUID("00000000-0000-0000-0000-000000000001")
 MEMBER_ID = UUID("00000000-0000-0000-0000-000000000002")
 OTHER_ID = UUID("00000000-0000-0000-0000-000000000003")
+ORG_ID = UUID("00000000-0000-0000-0000-000000000010")
+OTHER_ORG_ID = UUID("00000000-0000-0000-0000-000000000020")
 
 _ACTORS = {
-    "admin": Actor(id=ADMIN_ID, role=Role.ADMIN),
-    "member": Actor(id=MEMBER_ID, role=Role.MEMBER),
+    "admin": Actor(id=ADMIN_ID, role=Role.ADMIN, org_id=ORG_ID, org_role=OrgRole.OWNER),
+    "member": Actor(id=MEMBER_ID, role=Role.MEMBER, org_id=ORG_ID, org_role=OrgRole.MEMBER),
 }
 _FIELD_CHECKS = (
     ["full_name"],
     ["is_active"],
     ["is_active", "is_superuser"],
     ["full_name", "is_active"],
+    ["name", "slug"],
+    ["role"],
 )
 
 
 def _entities(actor_id: UUID) -> list[dict[str, str] | None]:
-    return [None, {"id": str(actor_id)}, {"id": str(OTHER_ID)}]
+    return [
+        None,
+        {"id": str(actor_id), "org_id": str(ORG_ID), "user_id": str(actor_id)},
+        {"id": str(OTHER_ID), "org_id": str(OTHER_ORG_ID), "user_id": str(OTHER_ID)},
+    ]
 
 
 def _allowed(

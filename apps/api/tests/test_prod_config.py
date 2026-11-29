@@ -7,10 +7,11 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from psycopg.conninfo import conninfo_to_dict
 from pydantic import ValidationError
+from sqlalchemy.dialects.postgresql import asyncpg as asyncpg_dialect
 from sqlalchemy.engine import make_url
 
 from app.core.config import Settings
-from app.db.session import apply_sslmode
+from app.db.session import apply_sslmode, asyncpg_ssl_connect_args, split_asyncpg_dsn_and_ssl
 
 _DEFAULT_SECRET = Settings.model_fields["secret_key"].default
 _SECRET = "s" * 40
@@ -134,3 +135,27 @@ def test_dsn_encodes_url_unsafe_credentials(password: str) -> None:
     assert make_url(settings.database_url_async).password == password
     assert make_url(settings.database_url_sync).password == password
     assert conninfo_to_dict(settings.database_url_procrastinate)["password"] == password
+
+
+def test_asyncpg_ssl_connect_args_and_dsn_split() -> None:
+    dsn = "postgresql+asyncpg://u:p@db.neon.tech:5432/app?sslmode=require&application_name=api"
+    clean_dsn, connect_args = split_asyncpg_dsn_and_ssl(dsn, None)
+
+    assert "sslmode" not in clean_dsn
+    assert "application_name=api" in clean_dsn
+    assert connect_args == {"ssl": "require"}
+
+    # Prova no dialeto real: asyncpg.connect() nunca pode receber kwarg `sslmode`.
+    _args, kwargs = asyncpg_dialect.dialect().create_connect_args(make_url(clean_dsn))
+    assert "sslmode" not in kwargs
+    assert asyncpg_ssl_connect_args("disable") == {"ssl": False}
+    assert asyncpg_ssl_connect_args(None) == {}
+
+    with pytest.raises(ValueError, match="DB_SSLMODE"):
+        asyncpg_ssl_connect_args("invalid-mode")
+
+
+def test_procrastinate_dsn_applies_db_sslmode() -> None:
+    settings = Settings(app_env="local", db_sslmode="require")
+    params = conninfo_to_dict(settings.database_url_procrastinate)
+    assert params["sslmode"] == "require"

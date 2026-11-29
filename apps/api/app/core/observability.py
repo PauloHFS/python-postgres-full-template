@@ -104,7 +104,7 @@ def build_resource(config: Settings | None = None) -> Resource:
         SERVICE_NAME: cfg.otel_service_name or cfg.app_name,
         "service.version": cfg.app_version,
         "deployment.environment": cfg.app_env,
-        "service.namespace": "lean",
+        "service.namespace": cfg.effective_otel_namespace,
     }
     attributes.update(parse_resource_attributes(cfg.otel_resource_attributes))
     return Resource.create(attributes)
@@ -318,7 +318,7 @@ def shutdown_tracing() -> None:
         _meter_provider = None
 
 
-def get_meter(name: str = "lean.meter") -> Meter:
+def get_meter(name: str = "app.meter") -> Meter:
     """Retorna um Meter globalmente registrado ou no-op."""
     return metrics.get_meter(name)
 
@@ -423,7 +423,7 @@ def current_trace_id() -> str | None:
 
 
 # Instrumentação de Jobs (métricas RED para background workers)
-_jobs_meter = metrics.get_meter("lean.jobs")
+_jobs_meter = metrics.get_meter("app.jobs")
 _job_duration_histogram = _jobs_meter.create_histogram(
     name="jobs.execution.duration",
     unit="s",

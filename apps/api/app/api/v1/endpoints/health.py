@@ -17,10 +17,12 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from app.api.schemas import HealthResponse
+from app.core.config import settings
 from app.db.session import SessionLocal
 
 router = APIRouter()
 livez_router = APIRouter()
+config_router = APIRouter()
 
 # Teto do probe de readiness: DB lento não deve segurar o request.
 DB_PROBE_TIMEOUT_S = 2.0
@@ -28,6 +30,20 @@ DB_PROBE_TIMEOUT_S = 2.0
 
 class LivenessOut(BaseModel):
     status: Literal["ok"] = "ok"
+
+
+class AppConfigOut(BaseModel):
+    app_name: str
+    require_email_verification: bool
+
+
+@config_router.get("", response_model=AppConfigOut, summary="Public app configuration")
+async def app_config() -> AppConfigOut:
+    """Metadados públicos da aplicação consumidos pelo frontend."""
+    return AppConfigOut(
+        app_name=settings.app_name,
+        require_email_verification=settings.require_email_verification,
+    )
 
 
 async def _db_ok() -> bool:

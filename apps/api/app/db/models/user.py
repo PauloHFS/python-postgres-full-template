@@ -24,6 +24,9 @@ class User(Base):
     is_superuser: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    email_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # 2FA / TOTP
     totp_enabled: Mapped[bool] = mapped_column(

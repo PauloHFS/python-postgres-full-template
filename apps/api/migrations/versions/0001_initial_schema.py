@@ -96,6 +96,29 @@ _CRON_JOBS = [
              WHERE expires_at < now() - interval '7 days'
         """,
     },
+    {
+        "name": "cleanup-auth-tokens",
+        "schedule": "*/15 * * * *",  # every 15min
+        "sql": """
+            DELETE FROM auth_tokens
+             WHERE expires_at < now() - interval '1 hour'
+        """,
+    },
+    {
+        "name": "cleanup-procrastinate-jobs",
+        "schedule": "0 5 * * *",  # daily 05:00
+        "sql": """
+            DELETE FROM procrastinate_jobs j
+             WHERE j.status IN ('succeeded', 'aborted')
+               AND (j.scheduled_at IS NULL OR j.scheduled_at < now() - interval '30 days')
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM procrastinate_events e
+                    WHERE e.job_id = j.id
+                      AND e.at >= now() - interval '30 days'
+               )
+        """,
+    },
 ]
 
 
@@ -158,14 +181,15 @@ def upgrade() -> None:
     # ---------- 2. users -----------------------------------------------------
     op.execute("""
         CREATE TABLE IF NOT EXISTS users (
-            id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            email         CITEXT NOT NULL UNIQUE,
-            password_hash TEXT   NOT NULL,
-            full_name     TEXT,
-            is_active     BOOLEAN NOT NULL DEFAULT TRUE,
-            is_superuser  BOOLEAN NOT NULL DEFAULT FALSE,
-            created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-            updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+            id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            email             CITEXT NOT NULL UNIQUE,
+            password_hash     TEXT   NOT NULL,
+            full_name         TEXT,
+            is_active         BOOLEAN NOT NULL DEFAULT TRUE,
+            is_superuser      BOOLEAN NOT NULL DEFAULT FALSE,
+            email_verified_at TIMESTAMPTZ,
+            created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
         );
     """)
     # GET /users pagina com ORDER BY created_at DESC LIMIT/OFFSET; o btree em
@@ -192,21 +216,55 @@ def upgrade() -> None:
         FOR EACH ROW EXECUTE FUNCTION set_updated_at();
     """)
 
+    # ---------- 2b. organizations & memberships (multi-tenancy) --------------
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS organizations (
+            id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            name        TEXT NOT NULL,
+            slug        CITEXT NOT NULL UNIQUE,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+    """)
+    op.execute("DROP TRIGGER IF EXISTS trg_organizations_updated_at ON organizations;")
+    op.execute("""
+        CREATE TRIGGER trg_organizations_updated_at
+        BEFORE UPDATE ON organizations
+        FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    """)
+
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS memberships (
+            id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            org_id      UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            role        TEXT NOT NULL DEFAULT 'member'
+                        CONSTRAINT ck_memberships_role CHECK (role IN ('owner', 'admin', 'member')),
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+            CONSTRAINT uq_memberships_org_user UNIQUE (org_id, user_id)
+        );
+    """)
+    op.create_index("ix_memberships_org_id", "memberships", ["org_id"], if_not_exists=True)
+    op.create_index("ix_memberships_user_id", "memberships", ["user_id"], if_not_exists=True)
+
     # ---------- 3. sessions (server-side) ------------------------------------
     # Token opaco, armazenamos só o hash; cookie envia o token cru.
     op.execute("""
         CREATE TABLE IF NOT EXISTS sessions (
-            id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            token_hash  TEXT NOT NULL UNIQUE,
-            user_agent  TEXT,
-            ip          INET,
-            created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-            last_seen   TIMESTAMPTZ NOT NULL DEFAULT now(),
-            expires_at  TIMESTAMPTZ NOT NULL
+            id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            active_org_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
+            token_hash    TEXT NOT NULL UNIQUE,
+            user_agent    TEXT,
+            ip            INET,
+            created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+            last_seen     TIMESTAMPTZ NOT NULL DEFAULT now(),
+            reauth_at     TIMESTAMPTZ,
+            expires_at    TIMESTAMPTZ NOT NULL
         );
     """)
     op.create_index("ix_sessions_user_id", "sessions", ["user_id"], if_not_exists=True)
+    op.create_index("ix_sessions_active_org_id", "sessions", ["active_org_id"], if_not_exists=True)
     op.create_index("ix_sessions_expires_at", "sessions", ["expires_at"], if_not_exists=True)
 
     # ---------- 4. kv_cache (UNLOGGED) ---------------------------------------
@@ -221,6 +279,21 @@ def upgrade() -> None:
         );
     """)
     op.create_index("ix_kv_cache_expires_at", "kv_cache", ["expires_at"], if_not_exists=True)
+
+    # ---------- 4b. auth_tokens (LOGGED) -------------------------------------
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS auth_tokens (
+            key          TEXT PRIMARY KEY,
+            kind         TEXT NOT NULL,
+            secret_hash  TEXT,
+            payload      JSONB NOT NULL,
+            attempts     INTEGER NOT NULL DEFAULT 0,
+            expires_at   TIMESTAMPTZ NOT NULL,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+    """)
+    op.create_index("ix_auth_tokens_kind", "auth_tokens", ["kind"], if_not_exists=True)
+    op.create_index("ix_auth_tokens_expires_at", "auth_tokens", ["expires_at"], if_not_exists=True)
 
     # ---------- 5. rate_limits -----------------------------------------------
     # chave opaca (recomendação: "ip:endpoint" ou "user:endpoint"), janela fixa.
@@ -340,12 +413,15 @@ def downgrade() -> None:
     """)
 
     op.execute("DROP TABLE IF EXISTS rate_limits;")
+    op.execute("DROP TABLE IF EXISTS auth_tokens;")
     op.execute("DROP TABLE IF EXISTS kv_cache;")
     op.execute("DROP TABLE IF EXISTS dead_letters;")
     op.execute("DROP TABLE IF EXISTS job_rate_limits;")
 
+    op.execute("DROP TABLE IF EXISTS sessions;")
+    op.execute("DROP TABLE IF EXISTS memberships;")
+    op.execute("DROP TRIGGER IF EXISTS trg_organizations_updated_at ON organizations;")
+    op.execute("DROP TABLE IF EXISTS organizations;")
     op.execute("DROP TRIGGER IF EXISTS trg_users_updated_at ON users;")
     op.execute("DROP FUNCTION IF EXISTS set_updated_at();")
-
-    op.execute("DROP TABLE IF EXISTS sessions;")
     op.execute("DROP TABLE IF EXISTS users;")

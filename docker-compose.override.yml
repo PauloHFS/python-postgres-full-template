@@ -2,10 +2,9 @@
 # Override de DESENVOLVIMENTO (só local).
 #
 # O `docker compose` mescla este arquivo automaticamente quando roda sem `-f`.
-# No Coolify NÃO: ele roda `docker compose -f docker-compose.yml --env-file .env
-# up -d`, então este override é ignorado e o deploy fica sem porta publicada no
-# host (o proxy fala com o container pelo IP da rede Docker). O CI também usa
-# `-f docker-compose.yml` explícito para testar o artefato de prod.
+# Em produção/CI usa-se `docker compose -f docker-compose.yml ...` (ou execução
+# direta dos containers via Dockerfile), ignorando este override para não
+# publicar portas diretamente no host (o proxy fala pela rede interna).
 #
 # Por que existe: no macOS o host só alcança containers por porta publicada.
 # O Vite (proxy /api -> :8000), o Playwright rodando no host, a stack do

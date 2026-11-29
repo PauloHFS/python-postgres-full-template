@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from typing import Annotated, Any, cast
+from datetime import datetime
+from typing import cast
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from opentelemetry import trace
-from pydantic import AfterValidator, BaseModel, EmailStr, Field
-from sqlalchemy import text
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import CursorResult, text
 from sqlalchemy.exc import IntegrityError
 
-from app.api.deps import DB, CurrentUser
-from app.api.schemas import OkOut, UserOut
-from app.core import cache
+from app.api.deps import DB, CurrentSession, CurrentUser
+from app.api.schemas import OkOut, Password, UserOut
+from app.core import auth_tokens
 from app.core import totp as totp_mod
 from app.core.config import settings
 from app.core.logging import get_logger
@@ -24,14 +26,15 @@ from app.core.security import (
     DUMMY_PASSWORD_HASH,
     clear_session_cookie,
     generate_session_token,
-    hash_password,
+    hash_password_async,
     hash_session_token,
     session_expiry,
     set_session_cookie,
-    verify_password,
+    verify_password_async,
 )
 from app.jobs.app import defer_job
 from app.jobs.tasks.email import send_email
+from app.services.orgs import create_personal_org, first_org_for_user
 
 router = APIRouter()
 log = get_logger("auth")
@@ -41,13 +44,6 @@ def _email_fingerprint(email: str) -> str:
     """sha256 curto do e-mail normalizado — nunca logamos o endereço cru."""
     normalized = email.strip().lower()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
-
-
-def _max_72_utf8_bytes(value: str) -> str:
-    """bcrypt só considera 72 bytes; rejeitar aqui evita truncamento silencioso."""
-    if len(value.encode("utf-8")) > 72:
-        raise ValueError("senha deve ter no máximo 72 bytes UTF-8")
-    return value
 
 
 _COMMON_WEAK_PASSWORDS = frozenset(
@@ -114,17 +110,6 @@ def validate_nist_password(password: str, email: str | None = None) -> None:
             )
 
 
-# min_length vem de settings (não hardcode) para não divergir de hash_password;
-# max_length=72 em caracteres é o teto do bcrypt, e o AfterValidator garante o
-# teto em BYTES (um caractere multibyte pode ocupar mais de um byte).
-# Settings valida password_min_length <= 72 no boot (fail-fast).
-Password = Annotated[
-    str,
-    Field(min_length=settings.password_min_length, max_length=72),
-    AfterValidator(_max_72_utf8_bytes),
-]
-
-
 class RegisterIn(BaseModel):
     email: EmailStr
     password: Password
@@ -139,6 +124,10 @@ class LoginIn(BaseModel):
 class PasswordChangeIn(BaseModel):
     current_password: Password
     new_password: Password
+
+
+class ReauthIn(BaseModel):
+    current_password: Password
 
 
 class ForgotPasswordIn(BaseModel):
@@ -159,6 +148,24 @@ class EmailOtpVerifyIn(BaseModel):
     code: str = Field(pattern=r"^\d{6}$")
 
 
+class EmailVerifyIn(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+
+
+class SessionItemOut(BaseModel):
+    id: UUID
+    user_agent: str | None
+    ip: str | None
+    created_at: datetime
+    last_seen: datetime
+    expires_at: datetime
+    is_current: bool
+
+
+class RevokeSessionsOut(BaseModel):
+    revoked: int
+
+
 class LoginOut(BaseModel):
     """Resposta de login: ou UserOut (login OK) ou challenge de 2FA pendente."""
 
@@ -167,6 +174,43 @@ class LoginOut(BaseModel):
     methods: list[str] = []
 
     user: UserOut | None = None
+
+
+_EMAIL_VERIFY_TTL_S = 60 * 60 * 24  # 24 horas
+
+
+async def _issue_email_verification(*, email: str, user_id: str) -> None:
+    """Gera token de confirmação de e-mail e enfileira o envio."""
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    await auth_tokens.put(
+        f"email_verify:{token_hash}",
+        "email_verify",
+        {"user_id": user_id},
+        ttl_s=_EMAIL_VERIFY_TTL_S,
+    )
+    verify_url = f"{settings.web_origin.rstrip('/')}/verify-email?token={raw_token}"
+    tracer = trace.get_tracer("app.api")
+    with tracer.start_as_current_span("auth.email.verify.send"):
+        job_payload = inject_trace_context(
+            {
+                "to": email,
+                "subject": f"Confirme seu e-mail — {settings.app_name}",
+                "text": (
+                    f"Bem-vindo ao {settings.app_name}.\n\n"
+                    f"Confirme seu endereço de e-mail acessando o link abaixo (válido por 24 horas):\n"
+                    f"{verify_url}\n"
+                ),
+            }
+        )
+        await defer_job(
+            send_email,
+            rate_limit_kind="email.send",
+            rate_limit_key=f"email_verify:{user_id}",
+            rate_limit_limit=5,
+            rate_limit_window_s=3600,
+            **job_payload,
+        )
 
 
 @router.post(
@@ -178,7 +222,7 @@ class LoginOut(BaseModel):
 async def register(payload: RegisterIn, session: DB) -> UserOut:
     await enforce_account_limit("register", payload.email, limit=3, window_s=3600)
     validate_nist_password(payload.password, payload.email)
-    ph = hash_password(payload.password)
+    ph = await hash_password_async(payload.password)
     try:
         row = (
             (
@@ -187,7 +231,7 @@ async def register(payload: RegisterIn, session: DB) -> UserOut:
                         """
                     INSERT INTO users (email, password_hash, full_name)
                     VALUES (:email, :ph, :name)
-                    RETURNING id, email, full_name, is_active, is_superuser
+                    RETURNING id, email, full_name, is_active, is_superuser, email_verified_at
                     """
                     ),
                     {"email": payload.email, "ph": ph, "name": payload.full_name},
@@ -198,16 +242,23 @@ async def register(payload: RegisterIn, session: DB) -> UserOut:
         )
         if not row:
             raise HTTPException(400, "could not create user")
+        org_id = await create_personal_org(
+            session,
+            user_id=row["id"],
+            email=str(row["email"]),
+            full_name=row["full_name"],
+        )
         await session.commit()
     except IntegrityError:
         raise HTTPException(status_code=409, detail="email already registered") from None
+    await _issue_email_verification(email=str(row["email"]), user_id=str(row["id"]))
     log.info(
         "auth.register",
         outcome="success",
         email_fp=_email_fingerprint(payload.email),
         user_id=str(row["id"]),
     )
-    return UserOut(**dict(row))
+    return UserOut(**dict(row), active_org_id=org_id)
 
 
 @router.post(
@@ -222,7 +273,8 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
         (
             await session.execute(
                 text(
-                    "SELECT id, email, password_hash, full_name, is_superuser, is_active, totp_enabled "
+                    "SELECT id, email, password_hash, full_name, is_superuser, is_active, "
+                    "totp_enabled, email_verified_at "
                     "FROM users WHERE email = :e"
                 ),
                 {"e": payload.email},
@@ -235,10 +287,10 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
     email_fp = _email_fingerprint(payload.email)
     if not row:
         # Mesmo custo do caminho com usuário: não revela existência da conta.
-        verify_password(payload.password, DUMMY_PASSWORD_HASH)
+        await verify_password_async(payload.password, DUMMY_PASSWORD_HASH)
         log.warning("auth.login", outcome="failure", reason="unknown_email", email_fp=email_fp)
         raise HTTPException(status_code=401, detail="invalid credentials")
-    if not verify_password(payload.password, row["password_hash"]):
+    if not await verify_password_async(payload.password, row["password_hash"]):
         log.warning("auth.login", outcome="failure", reason="invalid_password", email_fp=email_fp)
         raise HTTPException(status_code=401, detail="invalid credentials")
     if not row["is_active"]:
@@ -250,6 +302,15 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
             user_id=str(row["id"]),
         )
         raise HTTPException(status_code=403, detail="user inactive")
+    if settings.require_email_verification and row["email_verified_at"] is None:
+        log.warning(
+            "auth.login",
+            outcome="failure",
+            reason="email_unverified",
+            email_fp=email_fp,
+            user_id=str(row["id"]),
+        )
+        raise HTTPException(status_code=403, detail="email not verified")
 
     # Detecta métodos 2FA habilitados
     methods: list[str] = []
@@ -285,16 +346,18 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
         )
 
     # Sem 2FA → emite cookie direto
+    active_org_id = await first_org_for_user(session, row["id"])
     token = generate_session_token()
     await session.execute(
         text(
             """
-            INSERT INTO sessions (user_id, token_hash, user_agent, ip, expires_at)
-            VALUES (:uid, :th, :ua, :ip, :exp)
+            INSERT INTO sessions (user_id, active_org_id, token_hash, user_agent, ip, expires_at)
+            VALUES (:uid, :oid, :th, :ua, :ip, :exp)
             """
         ),
         {
             "uid": row["id"],
+            "oid": active_org_id,
             "th": hash_session_token(token),
             "ua": request.headers.get("user-agent"),
             "ip": request.client.host if request.client else None,
@@ -312,13 +375,15 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
             full_name=row["full_name"],
             is_active=row["is_active"],
             is_superuser=row["is_superuser"],
+            email_verified_at=row["email_verified_at"],
+            active_org_id=active_org_id,
         ),
     )
 
 
 @router.post("/logout", status_code=204, response_model=None)
 async def logout(request: Request, response: Response, session: DB) -> None:
-    token = request.cookies.get(settings.session_cookie_name)
+    token = request.cookies.get(settings.effective_session_cookie_name)
     if token:
         await session.execute(
             text("DELETE FROM sessions WHERE token_hash = :th"),
@@ -330,8 +395,122 @@ async def logout(request: Request, response: Response, session: DB) -> None:
 
 
 @router.get("/me", response_model=UserOut)
-async def me(user: CurrentUser) -> UserOut:
-    return UserOut.model_validate(user)
+async def me(ctx: CurrentSession) -> UserOut:
+    return UserOut.model_validate(ctx.user).model_copy(update={"active_org_id": ctx.active_org_id})
+
+
+@router.post(
+    "/email/verify",
+    response_model=OkOut,
+    dependencies=[Depends(rate_limit("auth.email.verify", limit=10, window_s=60))],
+)
+async def verify_email(payload: EmailVerifyIn, session: DB) -> OkOut:
+    """Consome token de confirmação de e-mail e marca `email_verified_at`."""
+    token_hash = hashlib.sha256(payload.token.strip().encode("utf-8")).hexdigest()
+    data = await auth_tokens.pop(f"email_verify:{token_hash}", "email_verify")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="invalid or expired verification token")
+    user_id = data.get("user_id")
+    if not isinstance(user_id, str) or not user_id:
+        raise HTTPException(status_code=400, detail="invalid or expired verification token")
+
+    res = cast(
+        CursorResult[object],
+        await session.execute(
+            text(
+                "UPDATE users SET email_verified_at = COALESCE(email_verified_at, now()) "
+                "WHERE id = :uid"
+            ),
+            {"uid": user_id},
+        ),
+    )
+    await session.commit()
+    if not res.rowcount:
+        raise HTTPException(status_code=400, detail="invalid or expired verification token")
+    log.info("auth.email.verified", user_id=user_id)
+    return OkOut(ok=True)
+
+
+@router.post(
+    "/email/resend-verification",
+    response_model=OkOut,
+    dependencies=[Depends(rate_limit("auth.email.resend", limit=5, window_s=60))],
+)
+async def resend_verification(ctx: CurrentSession) -> OkOut:
+    """Reenvia link de confirmação para o usuário autenticado se ainda não verificado."""
+    await enforce_account_limit("email.resend", ctx.user.email, limit=3, window_s=3600)
+    if ctx.user.email_verified_at is not None:
+        return OkOut(ok=True)
+    await _issue_email_verification(email=ctx.user.email, user_id=str(ctx.user.id))
+    log.info("auth.email.verification_resent", user_id=str(ctx.user.id))
+    return OkOut(ok=True)
+
+
+@router.get("/sessions", response_model=list[SessionItemOut])
+async def list_sessions(ctx: CurrentSession, session: DB) -> list[SessionItemOut]:
+    """Lista sessões ativas do usuário autenticado."""
+    rows = (
+        (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, user_agent, host(ip) AS ip, created_at, last_seen, expires_at
+                      FROM sessions
+                     WHERE user_id = :uid
+                       AND expires_at > now()
+                     ORDER BY last_seen DESC
+                    """
+                ),
+                {"uid": ctx.user.id},
+            )
+        )
+        .mappings()
+        .all()
+    )
+    return [
+        SessionItemOut(
+            id=r["id"],
+            user_agent=r["user_agent"],
+            ip=r["ip"],
+            created_at=r["created_at"],
+            last_seen=r["last_seen"],
+            expires_at=r["expires_at"],
+            is_current=(r["id"] == ctx.session_id),
+        )
+        for r in rows
+    ]
+
+
+@router.delete("/sessions/{session_id}", status_code=204, response_model=None)
+async def revoke_session(session_id: UUID, ctx: CurrentSession, session: DB) -> None:
+    """Revoga uma sessão específica do usuário autenticado."""
+    res = cast(
+        CursorResult[object],
+        await session.execute(
+            text("DELETE FROM sessions WHERE id = :sid AND user_id = :uid"),
+            {"sid": session_id, "uid": ctx.user.id},
+        ),
+    )
+    await session.commit()
+    if not res.rowcount:
+        raise HTTPException(status_code=404, detail="session not found")
+    log.info("auth.session.revoked", user_id=str(ctx.user.id), session_id=str(session_id))
+
+
+@router.post("/sessions/revoke-others", response_model=RevokeSessionsOut)
+async def revoke_other_sessions(ctx: CurrentSession, session: DB) -> RevokeSessionsOut:
+    """Encerra todas as outras sessões do usuário preservando a atual."""
+    res = cast(
+        CursorResult[object],
+        await session.execute(
+            text("DELETE FROM sessions WHERE user_id = :uid AND id != :sid"),
+            {"uid": ctx.user.id, "sid": ctx.session_id},
+        ),
+    )
+    await session.commit()
+    revoked = int(res.rowcount or 0)
+    log.info("auth.sessions.revoked_others", user_id=str(ctx.user.id), revoked=revoked)
+    return RevokeSessionsOut(revoked=revoked)
 
 
 _PASSWORD_RESET_TTL_S = 1800  # 30 minutos
@@ -342,6 +521,25 @@ def _hash_reset_token(token: str) -> str:
 
 
 @router.post(
+    "/reauth",
+    response_model=OkOut,
+    dependencies=[Depends(rate_limit("auth.reauth", limit=5, window_s=60))],
+)
+async def reauth(payload: ReauthIn, ctx: CurrentSession, session: DB) -> OkOut:
+    """Reautentica a sessão atual para operações sensíveis (step-up auth)."""
+    if not await verify_password_async(payload.current_password, ctx.user.password_hash):
+        log.warning("auth.reauth", outcome="failure", user_id=str(ctx.user.id))
+        raise HTTPException(status_code=401, detail="invalid current password")
+    await session.execute(
+        text("UPDATE sessions SET reauth_at = now() WHERE id = :id"),
+        {"id": ctx.session_id},
+    )
+    await session.commit()
+    log.info("auth.reauth", outcome="success", user_id=str(ctx.user.id))
+    return OkOut(ok=True)
+
+
+@router.post(
     "/password/change",
     response_model=OkOut,
     dependencies=[Depends(rate_limit("auth.password.change", limit=5, window_s=60))],
@@ -349,17 +547,17 @@ def _hash_reset_token(token: str) -> str:
 async def change_password(
     payload: PasswordChangeIn, request: Request, user: CurrentUser, session: DB
 ) -> OkOut:
-    if not verify_password(payload.current_password, user.password_hash):
+    if not await verify_password_async(payload.current_password, user.password_hash):
         log.warning("auth.password.change", outcome="failure", user_id=str(user.id))
         raise HTTPException(status_code=401, detail="invalid current password")
     validate_nist_password(payload.new_password, user.email)
-    new_hash = hash_password(payload.new_password)
+    new_hash = await hash_password_async(payload.new_password)
     await session.execute(
         text("UPDATE users SET password_hash = :ph WHERE id = :id"),
         {"ph": new_hash, "id": user.id},
     )
     # Revoga outras sessões ativas, preservando a atual.
-    current_token = request.cookies.get(settings.session_cookie_name)
+    current_token = request.cookies.get(settings.effective_session_cookie_name)
     if current_token:
         await session.execute(
             text("DELETE FROM sessions WHERE user_id = :uid AND token_hash != :th"),
@@ -399,13 +597,14 @@ async def forgot_password(payload: ForgotPasswordIn, session: DB) -> OkOut:
 
     raw_token = secrets.token_urlsafe(32)
     token_hash = _hash_reset_token(raw_token)
-    await cache.set(
+    await auth_tokens.put(
         f"pwd_reset:{token_hash}",
+        "pwd_reset",
         {"user_id": str(row["id"]), "email": str(row["email"])},
         ttl_s=_PASSWORD_RESET_TTL_S,
     )
     reset_url = f"{settings.web_origin.rstrip('/')}/reset-password?token={raw_token}"
-    tracer = trace.get_tracer("lean.api")
+    tracer = trace.get_tracer("app.api")
     with tracer.start_as_current_span("auth.password.forgot.email"):
         job_payload = inject_trace_context(
             {
@@ -443,24 +642,22 @@ async def forgot_password(payload: ForgotPasswordIn, session: DB) -> OkOut:
 async def reset_password(payload: ResetPasswordIn, session: DB) -> OkOut:
     token_hash = _hash_reset_token(payload.token.strip())
     key = f"pwd_reset:{token_hash}"
-    cached = await cache.get(key)
+    cached = await auth_tokens.pop(key, "pwd_reset")
     if not isinstance(cached, dict):
         log.warning("auth.password.reset", outcome="failure", reason="invalid_or_expired_token")
         raise HTTPException(status_code=400, detail="invalid or expired token")
-    payload_dict = cast(dict[str, Any], cached)
-    raw_uid = payload_dict.get("user_id")
+    raw_uid = cached.get("user_id")
     if not isinstance(raw_uid, str) or not raw_uid:
         log.warning("auth.password.reset", outcome="failure", reason="invalid_or_expired_token")
         raise HTTPException(status_code=400, detail="invalid or expired token")
-    await cache.delete(key)
 
     user_id = raw_uid
-    raw_email = payload_dict.get("email")
+    raw_email = cached.get("email")
     validate_nist_password(
         payload.new_password,
         raw_email if isinstance(raw_email, str) else None,
     )
-    new_hash = hash_password(payload.new_password)
+    new_hash = await hash_password_async(payload.new_password)
     await session.execute(
         text("UPDATE users SET password_hash = :ph WHERE id = :id"),
         {"ph": new_hash, "id": user_id},
@@ -509,22 +706,20 @@ async def request_email_otp(payload: EmailOtpRequestIn, session: DB) -> OkOut:
 
     code = f"{secrets.randbelow(1_000_000):06d}"
     code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
-    await cache.set(
+    await auth_tokens.put(
         _email_otp_cache_key(str(row["email"])),
-        {
-            "user_id": str(row["id"]),
-            "code_hash": code_hash,
-            "attempts": 0,
-        },
+        "email_otp",
+        {"user_id": str(row["id"])},
         ttl_s=_EMAIL_OTP_TTL_S,
+        secret_hash=code_hash,
     )
 
-    tracer = trace.get_tracer("lean.api")
+    tracer = trace.get_tracer("app.api")
     with tracer.start_as_current_span("auth.otp.email.send"):
         job_payload = inject_trace_context(
             {
                 "to": str(row["email"]),
-                "subject": f"Seu código de acesso: {code} — {settings.app_name}",
+                "subject": f"Seu código de acesso — {settings.app_name}",
                 "text": (
                     f"Seu código de acesso único para entrar em {settings.app_name} é:\n\n"
                     f"    {code}\n\n"
@@ -559,45 +754,44 @@ async def request_email_otp(payload: EmailOtpRequestIn, session: DB) -> OkOut:
 async def verify_email_otp(
     payload: EmailOtpVerifyIn, request: Request, response: Response, session: DB
 ) -> LoginOut:
-    """Valida o código OTP de 6 dígitos enviado por e-mail e inicia sessão (sem 2FA)."""
+    """Valida o código OTP de 6 dígitos enviado por e-mail (respeita 2FA se ativo)."""
     await enforce_account_limit("otp.email.verify", payload.email, limit=10, window_s=300)
     email_fp = _email_fingerprint(payload.email)
     key = _email_otp_cache_key(payload.email)
-    cached = await cache.get(key)
-    if not isinstance(cached, dict):
-        log.warning(
-            "auth.otp.email.verify", outcome="failure", reason="not_found", email_fp=email_fp
-        )
-        raise HTTPException(status_code=401, detail="invalid or expired code")
-
-    data = cast(dict[str, Any], cached)
-    expected_hash = str(data.get("code_hash", ""))
-    attempts = int(data.get("attempts", 0))
     given_hash = hashlib.sha256(payload.code.strip().encode("utf-8")).hexdigest()
 
-    if not secrets.compare_digest(expected_hash, given_hash):
-        attempts += 1
-        if attempts >= _EMAIL_OTP_MAX_ATTEMPTS:
-            await cache.delete(key)
-        else:
-            data["attempts"] = attempts
-            await cache.set(key, data, ttl_s=_EMAIL_OTP_TTL_S)
-        log.warning(
-            "auth.otp.email.verify",
-            outcome="failure",
-            reason="mismatch",
-            attempts=attempts,
-            email_fp=email_fp,
+    matched = await auth_tokens.pop_if_secret_match(
+        key,
+        "email_otp",
+        given_hash,
+        max_attempts=_EMAIL_OTP_MAX_ATTEMPTS,
+    )
+    if not isinstance(matched, dict):
+        attempts = await auth_tokens.bump_attempts(
+            key,
+            "email_otp",
+            max_attempts=_EMAIL_OTP_MAX_ATTEMPTS,
         )
+        if attempts is None:
+            log.warning(
+                "auth.otp.email.verify", outcome="failure", reason="not_found", email_fp=email_fp
+            )
+        else:
+            log.warning(
+                "auth.otp.email.verify",
+                outcome="failure",
+                reason="mismatch",
+                attempts=attempts,
+                email_fp=email_fp,
+            )
         raise HTTPException(status_code=401, detail="invalid or expired code")
 
-    await cache.delete(key)
-    user_id = str(data.get("user_id", ""))
+    user_id = str(matched.get("user_id", ""))
     row = (
         (
             await session.execute(
                 text(
-                    "SELECT id, email, full_name, is_superuser, is_active, totp_enabled "
+                    "SELECT id, email, full_name, is_superuser, is_active, totp_enabled, email_verified_at "
                     "FROM users WHERE id = :uid"
                 ),
                 {"uid": user_id},
@@ -609,26 +803,50 @@ async def verify_email_otp(
     if not row or not row["is_active"]:
         raise HTTPException(status_code=403, detail="user inactive")
 
-    # O código por e-mail já é prova de posse da caixa de entrada (fator único
-    # suficiente, padrão de mercado para passwordless): não exige 2FA adicional.
+    methods: list[str] = []
+    if not settings.email_otp_bypasses_2fa:
+        if row["totp_enabled"]:
+            methods.append("totp")
+        pk = await session.execute(
+            text("SELECT 1 FROM user_passkeys WHERE user_id = :uid LIMIT 1"),
+            {"uid": row["id"]},
+        )
+        if pk.scalar_one_or_none():
+            methods.append("passkey")
+
     log.info(
         "auth.otp.email.verify",
         outcome="success",
         email_fp=email_fp,
         user_id=str(row["id"]),
-        requires_2fa=False,
+        requires_2fa=bool(methods),
     )
 
+    if methods:
+        pending = await totp_mod.store_pending(
+            str(row["id"]),
+            ip=request.client.host if request.client else None,
+            ua=request.headers.get("user-agent"),
+        )
+        return LoginOut(
+            requires_2fa=True,
+            pending_token=pending,
+            methods=methods,
+            user=None,
+        )
+
+    active_org_id = await first_org_for_user(session, row["id"])
     token = generate_session_token()
     await session.execute(
         text(
             """
-            INSERT INTO sessions (user_id, token_hash, user_agent, ip, expires_at)
-            VALUES (:uid, :th, :ua, :ip, :exp)
+            INSERT INTO sessions (user_id, active_org_id, token_hash, user_agent, ip, expires_at)
+            VALUES (:uid, :oid, :th, :ua, :ip, :exp)
             """
         ),
         {
             "uid": row["id"],
+            "oid": active_org_id,
             "th": hash_session_token(token),
             "ua": request.headers.get("user-agent"),
             "ip": request.client.host if request.client else None,
@@ -646,5 +864,7 @@ async def verify_email_otp(
             full_name=row["full_name"],
             is_active=row["is_active"],
             is_superuser=row["is_superuser"],
+            email_verified_at=row["email_verified_at"],
+            active_org_id=active_org_id,
         ),
     )

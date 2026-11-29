@@ -6,9 +6,10 @@ Lê de .env / variáveis de ambiente. Importa em qualquer lugar como:
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from pydantic import (
     AliasChoices,
@@ -21,6 +22,16 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_SECRET_KEY = "change-me-please-32-bytes-minimum-aaaaaaaaaaaaaaaaaaaa"
+
+
+def apply_libpq_sslmode(dsn: str, sslmode: str | None) -> str:
+    """Anexa/sobrescreve `sslmode` em DSNs libpq/psycopg (nunca para asyncpg)."""
+    if not sslmode:
+        return dsn
+    parts = urlsplit(dsn)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["sslmode"] = sslmode
+    return urlunsplit(parts._replace(query=urlencode(query)))
 
 
 def _pg_creds(username: str, password: str) -> tuple[str, str]:
@@ -45,7 +56,8 @@ class Settings(BaseSettings):
 
     # --- Geral ---
     app_env: Literal["local", "staging", "prod"] = "local"
-    app_name: str = "python-postgres-full-template"
+    app_name: str = "Python Postgres App"
+    app_slug: str = "app"
     app_version: str = "0.1.0"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
@@ -71,11 +83,27 @@ class Settings(BaseSettings):
 
     # --- Auth ---
     secret_key: str = _DEFAULT_SECRET_KEY
-    session_cookie_name: str = "lm_session"
+    session_cookie_name: str | None = None
+    use_host_cookie_prefix: bool = True
     session_ttl_seconds: int = 60 * 60 * 24 * 30  # 30d
+    session_touch_interval_s: int = Field(default=300, ge=0)
     cookie_secure: bool = False
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
     password_min_length: int = 8
+    reauth_window_seconds: int = Field(default=300, ge=30)
+    email_otp_bypasses_2fa: bool = False
+    require_email_verification: bool = False
+    totp_issuer: str | None = None
+
+    # --- Email transacional (SMTP) ---
+    smtp_host: str = "localhost"
+    smtp_port: int = Field(default=1025, ge=1, le=65535)
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_ssl: bool = False
+    smtp_starttls: bool = False
+    email_from: str = "App <noreply@example.com>"
+    email_log_only: bool = False
 
     # --- Worker ---
     worker_poll_interval_ms: int = 500
@@ -85,6 +113,7 @@ class Settings(BaseSettings):
     # --- Observability (AD-011) ---
     # Tudo opcional: sem endpoint/DSN o tracing/logs/métricas é no-op.
     otel_service_name: str | None = None
+    otel_service_namespace: str | None = None
     otel_resource_attributes: str | None = None
     otel_exporter_otlp_endpoint: str | None = None
     otel_exporter_otlp_headers: str | None = None
@@ -103,6 +132,14 @@ class Settings(BaseSettings):
     sentry_traces_sample_rate: float = 0.0
     # Origens extras opcionais (separadas por espaço) para `connect-src` na CSP de prod.
     csp_connect_src: str | None = None
+
+    @field_validator("app_slug")
+    @classmethod
+    def _validate_app_slug(cls, value: str) -> str:
+        slug = value.strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", slug):
+            raise ValueError("APP_SLUG must match ^[a-z0-9][a-z0-9_-]*$")
+        return slug
 
     @field_validator("password_min_length")
     @classmethod
@@ -191,11 +228,42 @@ class Settings(BaseSettings):
         que recebe uma conninfo libpq (`postgresql://...`) — sem sufixo de driver
         SQLAlchemy. Derivamos da DSN sync removendo o `+psycopg2`.
         """
-        return self.database_url_sync.replace("+psycopg2", "")
+        raw = self.database_url_sync.replace("+psycopg2", "")
+        if not self.db_sslmode:
+            return raw
+        parts = urlsplit(raw)
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        if "sslmode" in query:
+            return raw
+        return apply_libpq_sslmode(raw, self.db_sslmode)
 
     @property
     def is_prod(self) -> bool:
         return self.app_env == "prod"
+
+    @property
+    def effective_totp_issuer(self) -> str:
+        return self.totp_issuer or self.app_name
+
+    @property
+    def effective_session_cookie_name(self) -> str:
+        base = self.session_cookie_name or f"{self.app_slug}_session"
+        if (
+            self.is_prod
+            and self.cookie_secure
+            and self.use_host_cookie_prefix
+            and not base.startswith("__Host-")
+        ):
+            return f"__Host-{base}"
+        return base
+
+    @property
+    def effective_otel_service_name(self) -> str:
+        return self.otel_service_name or f"{self.app_slug}-api"
+
+    @property
+    def effective_otel_namespace(self) -> str:
+        return self.otel_service_namespace or self.app_slug
 
 
 @lru_cache(maxsize=1)

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import secrets
 import string
 from typing import Any
@@ -21,11 +20,10 @@ from typing import Any
 import pyotp
 from cryptography.fernet import Fernet
 
-from app.core import cache
+from app.core import auth_tokens
 from app.core.config import settings
 
 _SECRET_BYTES = 20  # 160 bits, padrão RFC 6238
-_ISSUER = "Lean Monorepo"
 _RECOVERY_CODE_COUNT = 10
 
 
@@ -54,7 +52,7 @@ def provisioning_uri(secret: str, account: str) -> str:
     # pyotp 2.10 tipa `**kwargs` sem anotação (Unknown), e o pyright strict
     # reprova o retorno por isso; a assinatura real continua devolvendo str.
     return pyotp.TOTP(secret).provisioning_uri(  # pyright: ignore[reportUnknownMemberType]
-        name=account, issuer_name=_ISSUER
+        name=account, issuer_name=settings.effective_totp_issuer
     )
 
 
@@ -94,15 +92,14 @@ async def store_pending(
     payload: dict[str, Any] = {"user_id": user_id, "ip": ip, "ua": ua}
     if challenge is not None:
         payload["challenge"] = challenge
-    await cache.set(f"2fa:pending:{token}", json.dumps(payload), ttl_s=_PENDING_TTL_S)
+    await auth_tokens.put(
+        f"2fa:pending:{token}",
+        "2fa_pending",
+        payload,
+        ttl_s=_PENDING_TTL_S,
+    )
     return token
 
 
 async def consume_pending(token: str) -> dict[str, Any] | None:
-    raw = await cache.get(f"2fa:pending:{token}")
-    if raw is None:
-        return None
-    await cache.delete(f"2fa:pending:{token}")
-    if isinstance(raw, str):
-        return json.loads(raw)
-    return raw
+    return await auth_tokens.pop(f"2fa:pending:{token}", "2fa_pending")

@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, EmailStr, Field
 
-from app.api.deps import DB, CurrentActor, CurrentUser
+from app.api.deps import DB, CurrentActor, CurrentSession
 from app.api.schemas import UserOut, UserUpdateIn
 from app.core.ratelimit import rate_limit
 from app.services import outbound_email
@@ -42,8 +42,8 @@ async def list_users(
 
 
 @router.get("/me", response_model=UserOut)
-async def get_me(user: CurrentUser) -> UserOut:
-    return UserOut.model_validate(user)
+async def get_me(ctx: CurrentSession) -> UserOut:
+    return UserOut.model_validate(ctx.user).model_copy(update={"active_org_id": ctx.active_org_id})
 
 
 @router.patch("/{user_id}", response_model=UserOut)

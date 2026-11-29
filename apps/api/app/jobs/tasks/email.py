@@ -36,4 +36,4 @@ async def send_email(
     del ctx, trace_context  # ctx e trace_context tratados pelo wrapper da task
     recipients = to if isinstance(to, list) else [to]
     await email_module.send_email(to=to, subject=subject, text=text, html=html)
-    return {"to": recipients, "subject": subject}
+    return {"recipient_count": len(recipients), "status": "sent"}

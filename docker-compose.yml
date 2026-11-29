@@ -1,16 +1,15 @@
 # =============================================================================
-# Stack do lean monorepo.
+# Stack base (desenvolvimento local, CI e deploy via Docker Compose).
 # Perfis:
 #   - default: postgres + pgbouncer + migrate + api + worker (a stack inteira)
 #   - dev:     mailpit (SMTP de captura + web UI), só quando pedido
-# Serviços core SEM profile: o Coolify roda `docker compose up -d` sem
-# `--profile` e serviço com profile não sobe.
+# Serviços core SEM profile para `docker compose up -d` subir tudo sem flags.
 #
 # Portas: este arquivo é o artefato de deploy e NÃO publica porta no host
 # (api e postgres ficam só com `expose:`). Quem publica 127.0.0.1:8000 e
 # 127.0.0.1:5432 no dev local é o `docker-compose.override.yml`, mesclado
-# automaticamente pelo `docker compose` sem `-f`. O Coolify e o CI usam `-f`
-# explícito e portanto ignoram o override.
+# automaticamente pelo `docker compose` sem `-f`. O CI e deploys em produção
+# usam `-f docker-compose.yml` explícito e ignoram o override.
 # =============================================================================
 name: python-postgres-full-template
 
@@ -22,7 +21,6 @@ services:
     # /var/lib/postgresql/18/docker e o VOLUME é /var/lib/postgresql (por isso o
     # mount abaixo não leva o sufixo /data das majors 16/17).
     image: postgres:18-alpine
-    container_name: lm_postgres
     restart: unless-stopped
     # Shutdown com folga: o Postgres precisa fechar as conexões e fechar o
     # checkpoint antes do SIGKILL (o default do Docker são 10s).
@@ -68,8 +66,8 @@ services:
       - jit=off
     expose:
       # Sem porta publicada no host: o backup/restore em prod roda por
-      # `docker compose exec` (ver scripts/backup.sh) e o Coolify fala com o
-      # container pela rede Docker.
+      # `docker compose exec` (ver scripts/backup.sh) e os serviços falam
+      # entre si pela rede Docker interna.
       - "5432"
     volumes:
       - pgdata:/var/lib/postgresql
@@ -86,14 +84,12 @@ services:
       start_period: 60s
 
   # ---- pgbouncer: pooler de conexao da API (AD-037) -----------------------
-  # Sem `profiles:` pelo mesmo motivo dos demais servicos core (bug #6395 do
-  # Coolify). Fica sempre no ar, mas so tem efeito quando a API recebe
-  # DATABASE_URL_POOLER; sem ela, a API fala direto no Postgres.
+  # Sem `profiles:` para ficar disponível no boot padrão, mas só tem efeito
+  # quando a API recebe DATABASE_URL_POOLER; sem ela, a API fala direto no Postgres.
   # Somente a API usa o pooler: worker (LISTEN/NOTIFY) e migrate (DDL) precisam
   # de conexao direta e persistente.
   pgbouncer:
     image: edoburu/pgbouncer:v1.26.1-p0
-    container_name: lm_pgbouncer
     restart: unless-stopped
     # Sem porta publicada no host: a API fala pela rede Docker e o console
     # admin nao sai do container.
@@ -152,7 +148,6 @@ services:
   # (`--profile dev`), expondo o relay SMTP accept-any (1025) e a UI (8025).
   mailpit:
     image: axllent/mailpit:v1.32.0
-    container_name: lm_mailpit
     profiles: ["dev"]
     restart: unless-stopped
     environment:
@@ -169,14 +164,12 @@ services:
   # `alembic upgrade head` acontece uma única vez (sem corrida entre eles).
   # `migrate`, `api` e `worker` apontam para a MESMA tag (${APP_IMAGE}): o
   # build é feito uma vez por deploy e os três containers saem do mesmo
-  # artefato — sem `image:`, o Compose criaria uma tag por serviço e o
-  # Coolify.buildaria a mesma imagem três vezes.
+  # artefato — sem `image:`, o Compose criaria e buildaria uma tag por serviço.
   migrate:
     image: ${APP_IMAGE:-python-postgres-full-template:local}
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: lm_migrate
     restart: "no"
     # One-shot: não serve HTTP, então o HEALTHCHECK da imagem (que sobe o
     # /api/v1/livez) falharia para sempre → "unhealthy" sem significado.
@@ -199,7 +192,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: lm_api
     restart: unless-stopped
     stop_grace_period: 30s
     env_file: .env
@@ -211,9 +203,9 @@ services:
       # o pooler: postgresql+asyncpg://app:app@pgbouncer:6432/app
       DATABASE_URL_POOLER: ${DATABASE_URL_POOLER:-}
     expose:
-      # Porta interna do container. No Coolify o proxy (Traefik) fala com o
-      # container pelo IP da rede Docker; no dominio, o sufixo precisa ser
-      # :8000. As portas de dev local vivem em docker-compose.override.yml.
+      # Porta interna do container. O proxy reverso (Traefik/Caddy/Nginx/tunnel)
+      # fala com o container pela rede Docker ou loopback na porta 8000.
+      # As portas de dev local vivem em docker-compose.override.yml.
       - "8000"
     depends_on:
       postgres:
@@ -229,7 +221,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: lm_worker
     restart: unless-stopped
     stop_grace_period: 30s
     # O worker não serve HTTP: o HEALTHCHECK da imagem (que sobe o /api/v1/livez)

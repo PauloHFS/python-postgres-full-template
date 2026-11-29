@@ -109,6 +109,15 @@ async def test_register_enforces_3_per_3600s_per_email(
 
     monkeypatch.setattr(auth, "enforce_account_limit", _enforce)
     uid = uuid4()
+
+    async def _org(*_args: Any, **_kwargs: Any) -> Any:
+        return uid
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(auth, "create_personal_org", _org)
+    monkeypatch.setattr(auth, "_issue_email_verification", _noop)
     session = _Session(
         {
             "id": uid,
@@ -116,6 +125,7 @@ async def test_register_enforces_3_per_3600s_per_email(
             "full_name": None,
             "is_active": True,
             "is_superuser": False,
+            "email_verified_at": None,
         }
     )
 

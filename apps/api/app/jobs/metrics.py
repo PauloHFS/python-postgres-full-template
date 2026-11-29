@@ -38,7 +38,7 @@ DEAD_LETTERS_SQL = """
     GROUP BY status;
 """
 
-_meter = metrics.get_meter("lean.jobs.queue")
+_meter = metrics.get_meter("app.jobs.queue")
 
 queue_size_gauge = _meter.create_gauge(
     name="jobs.queue.size",

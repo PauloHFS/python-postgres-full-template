@@ -59,7 +59,7 @@ def test_build_resource_identity() -> None:
     assert resource.attributes["service.name"] == settings.app_name
     assert resource.attributes["service.version"] == settings.app_version
     assert resource.attributes["deployment.environment"] == settings.app_env
-    assert resource.attributes["service.namespace"] == "lean"
+    assert resource.attributes["service.namespace"] == settings.effective_otel_namespace
 
 
 def test_build_sampler_always_off_drops() -> None:
@@ -177,16 +177,16 @@ def test_build_resource_respects_otel_service_name_and_attributes() -> None:
 
 def test_otlp_signal_endpoint_resolves_paths() -> None:
     assert (
-        otlp_signal_endpoint("https://otlp.02092000.xyz", "traces")
-        == "https://otlp.02092000.xyz/v1/traces"
+        otlp_signal_endpoint("https://otlp.observability.example.com", "traces")
+        == "https://otlp.observability.example.com/v1/traces"
     )
     assert (
-        otlp_signal_endpoint("https://otlp.02092000.xyz/", "metrics")
-        == "https://otlp.02092000.xyz/v1/metrics"
+        otlp_signal_endpoint("https://otlp.observability.example.com/", "metrics")
+        == "https://otlp.observability.example.com/v1/metrics"
     )
     assert (
-        otlp_signal_endpoint("https://otlp.02092000.xyz/v1/logs", "logs")
-        == "https://otlp.02092000.xyz/v1/logs"
+        otlp_signal_endpoint("https://otlp.observability.example.com/v1/logs", "logs")
+        == "https://otlp.observability.example.com/v1/logs"
     )
 
 
@@ -262,7 +262,7 @@ async def test_unhandled_500_preserves_x_trace_id_and_sentry_tag() -> None:
         sentry_events.append(attach_trace_id_to_sentry(event, hint))
 
     sentry_sdk.init(
-        dsn="https://public@rustrak.02092000.xyz/1",
+        dsn="https://public@errors.observability.example.com/1",
         integrations=[StarletteIntegration(), FastApiIntegration()],
         before_send=cast("Any", _capture_only),
         traces_sample_rate=0.0,
