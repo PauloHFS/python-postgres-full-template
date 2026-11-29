@@ -119,9 +119,11 @@ def _migrated_test_database(_postgres_url: str) -> Iterator[str]:
     jobs.AsyncSessionLocal = test_session_local
     job_metrics.AsyncSessionLocal = test_session_local
 
-    jobs_app.app.connector = procrastinate.PsycopgConnector(
+    test_connector = procrastinate.PsycopgConnector(
         conninfo=_libpq_url(test_url),
     )
+    jobs_app.app.connector = test_connector
+    jobs_app.app.job_manager.connector = test_connector
 
     yield test_url
 

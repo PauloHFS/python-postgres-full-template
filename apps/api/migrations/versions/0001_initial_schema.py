@@ -105,7 +105,7 @@ def upgrade() -> None:
     op.execute("""
         CREATE TABLE IF NOT EXISTS user_pii (
             user_id         UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-            email           CITEXT NOT NULL UNIQUE,
+            email           CITEXT NOT NULL CONSTRAINT uq_user_pii_email UNIQUE,
             password_hash   TEXT   NOT NULL,
             full_name       TEXT,
             totp_secret_enc BYTEA,
@@ -124,7 +124,7 @@ def upgrade() -> None:
         CREATE TABLE IF NOT EXISTS organizations (
             id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             name        TEXT NOT NULL,
-            slug        CITEXT NOT NULL UNIQUE,
+            slug        CITEXT NOT NULL CONSTRAINT uq_organizations_slug UNIQUE,
             created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
             updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
         );
@@ -157,7 +157,7 @@ def upgrade() -> None:
             id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             active_org_id UUID REFERENCES organizations(id) ON DELETE SET NULL,
-            token_hash    TEXT NOT NULL UNIQUE,
+            token_hash    TEXT NOT NULL CONSTRAINT uq_sessions_token_hash UNIQUE,
             user_agent    TEXT,
             ip            INET,
             created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -244,13 +244,15 @@ def upgrade() -> None:
             used_at   TIMESTAMPTZ
         );
     """)
-    op.execute("CREATE INDEX IF NOT EXISTS ix_recovery_codes_user ON totp_recovery_codes (user_id);")
+    op.execute(
+        "CREATE INDEX IF NOT EXISTS ix_totp_recovery_codes_user_id ON totp_recovery_codes (user_id);"
+    )
 
     op.execute("""
         CREATE TABLE IF NOT EXISTS user_passkeys (
             id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            credential_id BYTEA NOT NULL,
+            credential_id BYTEA NOT NULL CONSTRAINT uq_user_passkeys_credential_id UNIQUE,
             public_key    BYTEA NOT NULL,
             sign_count    BIGINT NOT NULL DEFAULT 0,
             name          TEXT NOT NULL DEFAULT 'passkey',
@@ -259,8 +261,7 @@ def upgrade() -> None:
             last_used_at  TIMESTAMPTZ
         );
     """)
-    op.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_passkeys_credential_id ON user_passkeys (credential_id);")
-    op.execute("CREATE INDEX IF NOT EXISTS ix_passkeys_user ON user_passkeys (user_id);")
+    op.execute("CREATE INDEX IF NOT EXISTS ix_user_passkeys_user_id ON user_passkeys (user_id);")
 
     # ---------- 8. LGPD: erasure_logs (tombstone) + audit_logs ---------------
     op.execute("""

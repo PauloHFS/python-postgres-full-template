@@ -69,7 +69,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Remove o pip que vem na base: não é usado em runtime (o venv é do uv e não
 # inclui system site-packages) e a cópia da base vendoriza libs com CVE HIGH
 # (msgpack, urllib3, pkg_resources). Remove também o wheel do ensurepip.
-RUN apt-get update && apt-get install -y --no-install-recommends tini \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends tini \
     && rm -rf /var/lib/apt/lists/* \
     && rm -rf /usr/local/lib/python3.13/site-packages/pip* \
               /usr/local/bin/pip* \

@@ -12,7 +12,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     LargeBinary,
-    String,
     Text,
 )
 from sqlalchemy.dialects.postgresql import CITEXT
@@ -75,7 +74,7 @@ class UserPii(Base):
         primary_key=True,
     )
     email: Mapped[str] = mapped_column(CITEXT(), unique=True, nullable=False)
-    password_hash: Mapped[str] = mapped_column(String, nullable=False)
-    full_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    full_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     totp_secret_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     updated_at: Mapped[UpdatedAt]
