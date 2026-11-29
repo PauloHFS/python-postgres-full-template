@@ -1,20 +1,24 @@
-"""OpenTelemetry + Sentry opcional (AD-011).
+"""OpenTelemetry (OTLP HTTP/Protobuf + Logs) e Rustrak/Sentry opcional (AD-011).
 
 Ativado quando `OTEL_EXPORTER_OTLP_ENDPOINT` ou `SENTRY_DSN` estão setados.
 Sem env, é no-op — não custa nada.
 
-Decisão: vendor-agnostic no app. Quem roteia OTLP pro vendor (Grafana Tempo,
-Honeycomb, Datadog, etc.) é o operador.
+Decisão: vendor-agnostic no app. No Modo B, exporta traces, métricas e logs via
+OTLP HTTP/Protobuf (`gzip`, `Bearer`, timeouts curtos) e correlaciona erros no
+Rustrak/Sentry via tag `trace_id`.
 """
 
 from __future__ import annotations
 
+import logging
+import sys
 import time
-from collections.abc import Mapping
-from typing import Any, cast
+from collections.abc import Mapping, MutableMapping
+from typing import Any, Literal, cast
 
+import structlog
 from fastapi import FastAPI
-from opentelemetry import metrics, trace
+from opentelemetry import _logs, metrics, trace
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.context import Context
 from opentelemetry.metrics import Meter
@@ -34,22 +38,76 @@ from opentelemetry.sdk.trace.sampling import (
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.core.config import Settings, settings
+from app.core.logging import add_trace_context
 
 _tracer_provider: TracerProvider | None = None
 _meter_provider: MeterProvider | None = None
+_logger_provider: Any = None
+_otel_log_handler: logging.Handler | None = None
+
+
+def _parse_kv_pairs(raw: str | None) -> dict[str, str]:
+    """Parseia lista `k=v,k2=v2` preservando `=` dentro do valor (ex.: base64/tokens)."""
+    if not raw:
+        return {}
+    result: dict[str, str] = {}
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry or "=" not in entry:
+            continue
+        key, value = entry.split("=", 1)
+        clean_key = key.strip()
+        if clean_key:
+            result[clean_key] = value.strip()
+    return result
+
+
+def parse_otlp_headers(raw: str | None) -> dict[str, str]:
+    """Converte `OTEL_EXPORTER_OTLP_HEADERS` (`k=v,...`) em dict para o exporter HTTP."""
+    return _parse_kv_pairs(raw)
+
+
+def parse_resource_attributes(raw: str | None) -> dict[str, str]:
+    """Converte `OTEL_RESOURCE_ATTRIBUTES` (`k=v,...`) em atributos de Resource."""
+    return _parse_kv_pairs(raw)
+
+
+def otlp_signal_endpoint(
+    base_endpoint: str,
+    signal: Literal["traces", "metrics", "logs"],
+) -> str:
+    """Resolve URL explícita `/v1/<signal>` para os exporters OTLP HTTP do SDK Python."""
+    base = base_endpoint.strip().rstrip("/")
+    suffix = f"/v1/{signal}"
+    if base.endswith(suffix):
+        return base
+    return f"{base}{suffix}"
+
+
+def otlp_timeout_seconds(timeout_ms: int) -> float:
+    """Converte `OTEL_EXPORTER_OTLP_TIMEOUT` (ms) para segundos com piso seguro."""
+    return max(0.1, timeout_ms / 1000.0)
+
+
+def _otlp_compression() -> Any:
+    from opentelemetry.exporter.otlp.proto.http import Compression
+
+    if settings.otel_exporter_otlp_compression == "none":
+        return Compression.NoCompression
+    return Compression.Gzip
 
 
 def build_resource(config: Settings | None = None) -> Resource:
-    """Resource com a identidade do serviço (app, versão e ambiente)."""
+    """Resource com a identidade do serviço (app, versão, ambiente e atributos extras)."""
     cfg = config if config is not None else settings
-    return Resource.create(
-        {
-            SERVICE_NAME: cfg.app_name,
-            "service.version": cfg.app_version,
-            "deployment.environment": cfg.app_env,
-            "service.namespace": "lean",
-        }
-    )
+    attributes: dict[str, str] = {
+        SERVICE_NAME: cfg.otel_service_name or cfg.app_name,
+        "service.version": cfg.app_version,
+        "deployment.environment": cfg.app_env,
+        "service.namespace": "lean",
+    }
+    attributes.update(parse_resource_attributes(cfg.otel_resource_attributes))
+    return Resource.create(attributes)
 
 
 def build_sampler(config: Settings | None = None) -> Sampler:
@@ -72,7 +130,7 @@ def build_sampler(config: Settings | None = None) -> Sampler:
 
 
 def setup_tracing() -> TracerProvider | None:
-    """Configura propagator e provider (API ou worker). Retorna None se desligado.
+    """Configura propagator e provider OTLP HTTP (API ou worker). Retorna None se desligado.
 
     O propagator W3C é sempre instalado, mesmo sem exporter, para que o
     contexto de entrada (`traceparent`) alimente logs e spans manuais.
@@ -88,15 +146,26 @@ def setup_tracing() -> TracerProvider | None:
     if not settings.otel_exporter_otlp_endpoint:
         return None
 
-    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+    exporter = OTLPSpanExporter(
+        endpoint=otlp_signal_endpoint(settings.otel_exporter_otlp_endpoint, "traces"),
+        headers=parse_otlp_headers(settings.otel_exporter_otlp_headers) or None,
+        timeout=otlp_timeout_seconds(settings.otel_exporter_otlp_timeout),
+        compression=_otlp_compression(),
+    )
     provider = TracerProvider(
         resource=build_resource(settings),
         sampler=build_sampler(settings),
     )
     provider.add_span_processor(
-        BatchSpanProcessor(OTLPSpanExporter(endpoint=settings.otel_exporter_otlp_endpoint))
+        BatchSpanProcessor(
+            exporter,
+            max_queue_size=settings.otel_bsp_max_queue_size,
+            max_export_batch_size=settings.otel_bsp_max_export_batch_size,
+            schedule_delay_millis=settings.otel_bsp_schedule_delay,
+        )
     )
     trace.set_tracer_provider(provider)
     _tracer_provider = provider
@@ -104,7 +173,7 @@ def setup_tracing() -> TracerProvider | None:
 
 
 def setup_metrics() -> MeterProvider | None:
-    """Configura MeterProvider OTLP para API ou worker. Retorna None se desligado."""
+    """Configura MeterProvider OTLP HTTP para API ou worker. Retorna None se desligado."""
     global _meter_provider  # noqa: PLW0603
 
     if _meter_provider is not None:
@@ -112,10 +181,15 @@ def setup_metrics() -> MeterProvider | None:
     if not settings.otel_exporter_otlp_endpoint:
         return None
 
-    from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
+    from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 
-    exporter = OTLPMetricExporter(endpoint=settings.otel_exporter_otlp_endpoint)
-    reader = PeriodicExportingMetricReader(exporter, export_interval_millis=15000)
+    exporter = OTLPMetricExporter(
+        endpoint=otlp_signal_endpoint(settings.otel_exporter_otlp_endpoint, "metrics"),
+        headers=parse_otlp_headers(settings.otel_exporter_otlp_headers) or None,
+        timeout=otlp_timeout_seconds(settings.otel_exporter_otlp_timeout),
+        compression=_otlp_compression(),
+    )
+    reader = PeriodicExportingMetricReader(exporter, export_interval_millis=30000)
     provider = MeterProvider(
         resource=build_resource(settings),
         metric_readers=[reader],
@@ -125,9 +199,117 @@ def setup_metrics() -> MeterProvider | None:
     return provider
 
 
+def _render_otel_log_line(
+    _logger: Any,
+    _method_name: str,
+    event_dict: MutableMapping[str, Any],
+) -> str:
+    """Renderiza log limpo sem ANSI com `trace_id=` para correlação no Loki/Grafana."""
+    level = str(event_dict.pop("level", "info")).upper()
+    logger_name = str(event_dict.pop("logger", "root"))
+    trace_id = event_dict.pop("trace_id", None)
+    event_dict.pop("span_id", None)
+    event_dict.pop("timestamp", None)
+    exc_text = event_dict.pop("exception", None)
+    event = str(event_dict.pop("event", ""))
+
+    extras = " ".join(f"{k}={v!r}" for k, v in event_dict.items())
+    parts = [f"{level} [{logger_name}]"]
+    if trace_id:
+        parts.append(f"trace_id={trace_id}")
+    if event:
+        parts.append(event)
+    if extras:
+        parts.append(extras)
+    line = " ".join(parts)
+    if exc_text:
+        return f"{line}\n{exc_text}"
+    return line
+
+
+def build_otel_log_handler(logger_provider: Any, level: int) -> logging.Handler:
+    """Cria `LoggingHandler` compatível com `structlog` sem vazar `_logger`/`_name`."""
+    from opentelemetry.instrumentation.logging.handler import LoggingHandler
+
+    class _StructlogSafeLoggingHandler(LoggingHandler):
+        def _get_attributes(self, record: logging.LogRecord) -> tuple[dict[str, Any], str | None]:
+            attributes, event_name = super()._get_attributes(record)
+            # `ProcessorFormatter.wrap_for_formatter` injeta `_logger` (objeto não serializável)
+            # e `_name` no LogRecord; filtrá-los evita warning + recursão no OTel SDK.
+            attributes.pop("_logger", None)
+            attributes.pop("_name", None)
+            return attributes, event_name
+
+    handler = _StructlogSafeLoggingHandler(level=level, logger_provider=logger_provider)
+    foreign_chain: list[structlog.types.Processor] = [
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        cast("structlog.types.Processor", add_trace_context),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+    ]
+    processors: list[structlog.types.Processor] = [
+        structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+        _render_otel_log_line,
+    ]
+    handler.setFormatter(
+        structlog.stdlib.ProcessorFormatter(
+            foreign_pre_chain=foreign_chain,
+            processors=processors,
+        )
+    )
+    return handler
+
+
+def setup_logs() -> Any | None:
+    """Configura exportação OTLP HTTP de logs para Alloy/Loki. Retorna None se desligado."""
+    global _logger_provider, _otel_log_handler  # noqa: PLW0603
+
+    if _logger_provider is not None:
+        return _logger_provider
+    if not settings.otel_exporter_otlp_endpoint:
+        return None
+
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+    exporter = OTLPLogExporter(
+        endpoint=otlp_signal_endpoint(settings.otel_exporter_otlp_endpoint, "logs"),
+        headers=parse_otlp_headers(settings.otel_exporter_otlp_headers) or None,
+        timeout=otlp_timeout_seconds(settings.otel_exporter_otlp_timeout),
+        compression=_otlp_compression(),
+    )
+    provider = LoggerProvider(resource=build_resource(settings))
+    provider.add_log_record_processor(
+        BatchLogRecordProcessor(
+            exporter,
+            schedule_delay_millis=settings.otel_bsp_schedule_delay,
+            max_export_batch_size=settings.otel_bsp_max_export_batch_size,
+            max_queue_size=settings.otel_bsp_max_queue_size,
+        )
+    )
+    _logs.set_logger_provider(provider)
+
+    level = getattr(logging, settings.log_level.upper(), logging.INFO)
+    handler = build_otel_log_handler(provider, level)
+    logging.getLogger().addHandler(handler)
+
+    _logger_provider = provider
+    _otel_log_handler = handler
+    return provider
+
+
 def shutdown_tracing() -> None:
-    """Flush + shutdown dos providers (evita perder spans e métricas no container)."""
-    global _tracer_provider, _meter_provider  # noqa: PLW0603
+    """Flush + shutdown dos providers (evita perder spans, métricas e logs no container)."""
+    global _tracer_provider, _meter_provider, _logger_provider, _otel_log_handler  # noqa: PLW0603
+    if _otel_log_handler is not None:
+        logging.getLogger().removeHandler(_otel_log_handler)
+        _otel_log_handler = None
+    if _logger_provider is not None:
+        _logger_provider.shutdown()
+        _logger_provider = None
     if _tracer_provider is not None:
         _tracer_provider.shutdown()
         _tracer_provider = None
@@ -142,18 +324,19 @@ def get_meter(name: str = "lean.meter") -> Meter:
 
 
 def setup_observability(app: FastAPI) -> TracerProvider | None:
-    """Inicializa tracing e métricas se `OTEL_EXPORTER_OTLP_ENDPOINT` estiver setado."""
+    """Inicializa tracing, métricas e logs se `OTEL_EXPORTER_OTLP_ENDPOINT` estiver setado."""
     provider = setup_tracing()
     if provider is None:
         return None
 
     setup_metrics()
+    setup_logs()
 
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
     from opentelemetry.instrumentation.logging import LoggingInstrumentor
     from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 
-    FastAPIInstrumentor.instrument_app(app)
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="api/v1/livez,api/v1/healthz")
     LoggingInstrumentor().instrument(set_logging_format=False)
 
     from app.db.session import engine
@@ -163,7 +346,7 @@ def setup_observability(app: FastAPI) -> TracerProvider | None:
     from app.core.logging import get_logger
 
     get_logger("otel").info(
-        "observabilidade inicializada (tracing + métricas)",
+        "observabilidade inicializada (otlp http: traces + métricas + logs)",
         endpoint=settings.otel_exporter_otlp_endpoint,
         sampler=settings.otel_traces_sampler,
         ratio=settings.otel_sample_ratio,
@@ -171,8 +354,31 @@ def setup_observability(app: FastAPI) -> TracerProvider | None:
     return provider
 
 
+def bind_trace_id_to_sentry_scope(trace_id: str | None) -> None:
+    """Grava `trace_id` no escopo corrente do Sentry ainda dentro do span da request."""
+    if trace_id is None or "sentry_sdk" not in sys.modules:
+        return
+    import sentry_sdk
+
+    if sentry_sdk.is_initialized():
+        sentry_sdk.set_tag("trace_id", trace_id)
+
+
+def attach_trace_id_to_sentry(event: dict[str, Any], _hint: Any) -> dict[str, Any]:
+    """Anexa `trace_id` do span corrente como tag do evento no Rustrak/Sentry."""
+    trace_id = current_trace_id()
+    if trace_id is not None:
+        raw_tags = event.get("tags")
+        tags: dict[str, Any] = (
+            cast("dict[str, Any]", raw_tags) if isinstance(raw_tags, dict) else {}
+        )
+        tags["trace_id"] = trace_id
+        event["tags"] = tags
+    return event
+
+
 def setup_sentry() -> None:
-    """Inicializa Sentry se DSN setado."""
+    """Inicializa Rustrak/Sentry se `SENTRY_DSN` estiver setado."""
     if not settings.sentry_dsn:
         return
 
@@ -191,6 +397,7 @@ def setup_sentry() -> None:
         # Profiling: custa CPU, deixa off por padrão
         profiles_sample_rate=0.0,
         traces_sample_rate=settings.sentry_traces_sample_rate,
+        before_send=cast("Any", attach_trace_id_to_sentry),
     )
 
 

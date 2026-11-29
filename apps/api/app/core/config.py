@@ -83,8 +83,16 @@ class Settings(BaseSettings):
     worker_visibility_timeout_s: int = 300
 
     # --- Observability (AD-011) ---
-    # Tudo opcional: sem endpoint/DSN o tracing é no-op.
+    # Tudo opcional: sem endpoint/DSN o tracing/logs/métricas é no-op.
+    otel_service_name: str | None = None
+    otel_resource_attributes: str | None = None
     otel_exporter_otlp_endpoint: str | None = None
+    otel_exporter_otlp_headers: str | None = None
+    otel_exporter_otlp_compression: Literal["gzip", "none"] = "gzip"
+    otel_exporter_otlp_timeout: int = Field(default=5000, gt=0)
+    otel_bsp_max_queue_size: int = Field(default=2048, gt=0)
+    otel_bsp_max_export_batch_size: int = Field(default=256, gt=0)
+    otel_bsp_schedule_delay: int = Field(default=5000, gt=0)
     otel_traces_sampler: str | None = None
     # Aceita também o nome padrão do OTel para o argumento do sampler.
     otel_sample_ratio: float = Field(
@@ -92,7 +100,9 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("OTEL_SAMPLE_RATIO", "OTEL_TRACES_SAMPLER_ARG"),
     )
     sentry_dsn: str | None = None
-    sentry_traces_sample_rate: float = 1.0
+    sentry_traces_sample_rate: float = 0.0
+    # Origens extras opcionais (separadas por espaço) para `connect-src` na CSP de prod.
+    csp_connect_src: str | None = None
 
     @field_validator("password_min_length")
     @classmethod

@@ -3,7 +3,6 @@
 # Perfis:
 #   - default: postgres + pgbouncer + migrate + api + worker (a stack inteira)
 #   - dev:     mailpit (SMTP de captura + web UI), só quando pedido
-#   - observability: otel-collector + tempo + prometheus + grafana
 # Serviços core SEM profile: o Coolify roda `docker compose up -d` sem
 # `--profile` e serviço com profile não sobe.
 #
@@ -248,69 +247,5 @@ services:
         condition: service_completed_successfully
     command: ["bash", "-lc", "/app/scripts/entrypoint.sh worker"]
 
-  # ---- Observability (Grafana stack, free e self-hosted) -------------------
-  # Sobe com: docker compose --profile observability up -d
-  # Quando ativo, o app deve ser startado com:
-  #   OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
-  otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.115.1
-    container_name: lm_otel_collector
-    profiles: ["observability"]
-    restart: unless-stopped
-    command: ["--config=/etc/otel/config.yaml"]
-    volumes:
-      - ./scripts/otel-collector.yaml:/etc/otel/config.yaml:ro
-    ports:
-      # Loopback: o app injeta OTLP por `otel-collector:4317` (rede Docker) e o
-      # Prometheus scrapeia `otel-collector:8889` — o publish no host não é
-      # usado por nada do stack e, em 0.0.0.0, seria um ingest OTLP aberto.
-      - "127.0.0.1:4317:4317"   # OTLP gRPC
-      - "127.0.0.1:4318:4318"   # OTLP HTTP
-
-  tempo:
-    image: grafana/tempo:2.6.0
-    container_name: lm_tempo
-    profiles: ["observability"]
-    restart: unless-stopped
-    command: ["-config.file=/etc/tempo.yaml"]
-    volumes:
-      - ./scripts/tempo.yaml:/etc/tempo.yaml:ro
-      - tempo-data:/var/tempo
-    ports:
-      - "127.0.0.1:3200:3200"   # tempo API
-
-  prometheus:
-    image: prom/prometheus:v3.0.1
-    container_name: lm_prometheus
-    profiles: ["observability"]
-    restart: unless-stopped
-    command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
-      - "--storage.tsdb.path=/prometheus"
-    ports:
-      - "127.0.0.1:9090:9090"
-    volumes:
-      - ./scripts/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prom-data:/prometheus
-
-  grafana:
-    image: grafana/grafana:11.3.1
-    container_name: lm_grafana
-    profiles: ["observability"]
-    restart: unless-stopped
-    environment:
-      # Default "admin" apenas para o profile observability local (127.0.0.1:3000).
-      # Sobrescreva GRAFANA_ADMIN_PASSWORD no .env se expor o Grafana.
-      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
-    ports:
-      # Loopback: o Grafana fica atrás do proxy do Coolify (ou de um tunnel) —
-      # em 0.0.0.0 ele ficaria público na porta 3000 da VPS.
-      - "127.0.0.1:3000:3000"
-    volumes:
-      - grafana-data:/var/lib/grafana
-
 volumes:
   pgdata:
-  tempo-data:
-  prom-data:
-  grafana-data:

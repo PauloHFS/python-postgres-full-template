@@ -24,6 +24,7 @@ from app.core.jobs import JobRateLimitExceeded
 from app.core.logging import get_logger
 from app.core.middleware import SecurityHeadersMiddleware, TraceIdMiddleware
 from app.core.observability import (
+    current_trace_id,
     setup_observability,
     setup_sentry,
     shutdown_tracing,
@@ -86,6 +87,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Trace-Id"],
 )
 app.add_middleware(SecurityHeadersMiddleware)
 
@@ -159,4 +161,6 @@ async def job_rate_limit_exceeded(request: Request, exc: JobRateLimitExceeded): 
 @app.exception_handler(Exception)
 async def unhandled_exception(request: Request, exc: Exception):  # noqa: ARG001
     log.exception("unhandled", path=str(request.url))
-    return JSONResponse(status_code=500, content={"detail": "internal error"})
+    trace_id = getattr(request.state, "trace_id", None) or current_trace_id()
+    headers = {"X-Trace-Id": trace_id} if isinstance(trace_id, str) else None
+    return JSONResponse(status_code=500, content={"detail": "internal error"}, headers=headers)

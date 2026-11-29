@@ -47,3 +47,23 @@ async def test_non_prod_omits_hsts_and_csp(monkeypatch: pytest.MonkeyPatch) -> N
     assert "Content-Security-Policy" not in response.headers
     # Os headers básicos continuam valendo em qualquer ambiente.
     assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+async def test_prod_csp_allows_sentry_origin_and_extra_connect_src(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        middleware,
+        "settings",
+        SimpleNamespace(
+            is_prod=True,
+            sentry_dsn="https://publickey123@rustrak.02092000.xyz/1",
+            csp_connect_src="https://api.example.com",
+        ),
+    )
+
+    response = await _dispatch()
+    csp = response.headers["Content-Security-Policy"]
+
+    assert "connect-src 'self' https://api.example.com https://rustrak.02092000.xyz;" in csp
+    assert "publickey123" not in csp

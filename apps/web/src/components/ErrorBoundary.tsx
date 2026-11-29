@@ -1,5 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 
+import { captureUiError } from '../lib/sentry'
+
 interface Props {
   children: ReactNode
 }
@@ -18,6 +20,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error('Erro não tratado na interface', error, info.componentStack)
+    captureUiError(error, info.componentStack)
   }
 
   render(): ReactNode {

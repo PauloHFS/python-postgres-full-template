@@ -2,23 +2,46 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
+from collections.abc import MutableMapping
+from typing import Any, cast
+
+import pytest
+import sentry_sdk
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from opentelemetry import trace
 from opentelemetry.context import Context
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import Decision
+from pydantic import ValidationError
+from sentry_sdk.integrations.fastapi import FastApiIntegration
+from sentry_sdk.integrations.starlette import StarletteIntegration
 
-from app.core.config import settings
-from app.core.logging import add_trace_context
+from app.core.config import Settings, settings
+from app.core.logging import add_trace_context, get_logger
+from app.core.middleware import TraceIdMiddleware
 from app.core.observability import (
     JobTimer,
+    attach_trace_id_to_sentry,
+    build_otel_log_handler,
     build_resource,
     build_sampler,
     current_trace_id,
     extract_trace_context,
     inject_trace_context,
+    otlp_signal_endpoint,
+    otlp_timeout_seconds,
+    parse_otlp_headers,
+    parse_resource_attributes,
     record_job_metric,
+    setup_logs,
     setup_metrics,
 )
 
@@ -117,6 +140,73 @@ def test_setup_metrics_disabled_without_endpoint() -> None:
     assert setup_metrics() is None
 
 
+def test_setup_logs_disabled_without_endpoint() -> None:
+    assert setup_logs() is None
+
+
+def test_parse_otlp_headers_preserves_equals_in_values() -> None:
+    raw = "Authorization=Bearer abc==, X-Custom = val=1 , invalid, =missing"
+    assert parse_otlp_headers(raw) == {
+        "Authorization": "Bearer abc==",
+        "X-Custom": "val=1",
+    }
+    assert parse_otlp_headers(None) == {}
+
+
+def test_parse_resource_attributes() -> None:
+    raw = "deployment.environment=prod, cloud.provider=garacloud"
+    assert parse_resource_attributes(raw) == {
+        "deployment.environment": "prod",
+        "cloud.provider": "garacloud",
+    }
+
+
+def test_build_resource_respects_otel_service_name_and_attributes() -> None:
+    custom = settings.model_copy(
+        update={
+            "otel_service_name": "meu-projeto-api",
+            "otel_resource_attributes": "cloud.provider=garacloud,deployment.environment=prod",
+        }
+    )
+    resource = build_resource(custom)
+
+    assert resource.attributes["service.name"] == "meu-projeto-api"
+    assert resource.attributes["cloud.provider"] == "garacloud"
+    assert resource.attributes["deployment.environment"] == "prod"
+
+
+def test_otlp_signal_endpoint_resolves_paths() -> None:
+    assert (
+        otlp_signal_endpoint("https://otlp.02092000.xyz", "traces")
+        == "https://otlp.02092000.xyz/v1/traces"
+    )
+    assert (
+        otlp_signal_endpoint("https://otlp.02092000.xyz/", "metrics")
+        == "https://otlp.02092000.xyz/v1/metrics"
+    )
+    assert (
+        otlp_signal_endpoint("https://otlp.02092000.xyz/v1/logs", "logs")
+        == "https://otlp.02092000.xyz/v1/logs"
+    )
+
+
+def test_otlp_timeout_seconds() -> None:
+    assert otlp_timeout_seconds(5000) == 5.0
+    assert otlp_timeout_seconds(0) == 0.1
+
+
+def test_attach_trace_id_to_sentry_adds_tag_only_inside_span() -> None:
+    outside = attach_trace_id_to_sentry({"message": "boom"}, {})
+    assert "tags" not in outside
+
+    tracer, _ = _tracer_with_exporter()
+    with tracer.start_as_current_span("err") as span:
+        expected = format(span.get_span_context().trace_id, "032x")
+        inside = attach_trace_id_to_sentry({"message": "boom"}, {})
+
+    assert inside["tags"]["trace_id"] == expected
+
+
 def test_job_timer_and_metrics_recording() -> None:
     # Não deve levantar exceções mesmo com meter padrão
     record_job_metric("email.send", "success", duration_s=0.05)
@@ -124,3 +214,123 @@ def test_job_timer_and_metrics_recording() -> None:
 
     with JobTimer("test.job"):
         pass
+
+
+def test_build_otel_log_handler_filters_structlog_internals_without_warnings(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exporter = InMemoryLogRecordExporter()
+    log_provider = LoggerProvider()
+    log_provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    handler = build_otel_log_handler(log_provider, logging.INFO)
+    tracer, _ = _tracer_with_exporter()
+
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        with tracer.start_as_current_span("log-span") as span:
+            expected_trace = format(span.get_span_context().trace_id, "032x")
+            get_logger("test.otel").info("evento limpo", user_id=42)
+    finally:
+        root.removeHandler(handler)
+        log_provider.shutdown()
+
+    stderr = capsys.readouterr().err
+    assert "Invalid type" not in stderr
+    assert "recursive logging" not in stderr
+
+    records = exporter.get_finished_logs()
+    assert len(records) == 1
+    log_record = records[0].log_record
+    assert isinstance(log_record.body, str)
+    assert f"trace_id={expected_trace}" in log_record.body
+    assert "evento limpo" in log_record.body
+    attrs = dict(log_record.attributes or {})
+    assert "_logger" not in attrs
+    assert "_name" not in attrs
+
+
+@pytest.mark.asyncio
+async def test_unhandled_500_preserves_x_trace_id_and_sentry_tag() -> None:
+    span_exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+
+    sentry_events: list[dict[str, Any]] = []
+
+    def _capture_only(event: dict[str, Any], hint: Any) -> None:
+        sentry_events.append(attach_trace_id_to_sentry(event, hint))
+
+    sentry_sdk.init(
+        dsn="https://public@rustrak.02092000.xyz/1",
+        integrations=[StarletteIntegration(), FastApiIntegration()],
+        before_send=cast("Any", _capture_only),
+        traces_sample_rate=0.0,
+    )
+
+    test_app = FastAPI()
+    test_app.add_middleware(TraceIdMiddleware)
+
+    @test_app.get("/boom")
+    async def boom() -> dict[str, str]:
+        raise RuntimeError("boom")
+
+    @test_app.exception_handler(Exception)
+    async def unhandled(request: Request, _exc: Exception) -> JSONResponse:
+        trace_id = getattr(request.state, "trace_id", None) or current_trace_id()
+        headers = {"X-Trace-Id": trace_id} if isinstance(trace_id, str) else None
+        return JSONResponse(status_code=500, content={"detail": "internal error"}, headers=headers)
+
+    FastAPIInstrumentor.instrument_app(test_app, tracer_provider=provider)
+
+    messages: list[MutableMapping[str, Any]] = []
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/boom",
+        "raw_path": b"/boom",
+        "query_string": b"",
+        "headers": [],
+        "server": ("127.0.0.1", 8000),
+        "client": ("127.0.0.1", 12345),
+    }
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(msg: MutableMapping[str, Any]) -> None:
+        messages.append(msg)
+
+    try:
+        with contextlib.suppress(RuntimeError):
+            await test_app(scope, receive, send)
+    finally:
+        FastAPIInstrumentor.uninstrument_app(test_app)
+        provider.shutdown()
+        sentry_sdk.init(dsn=None)
+
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    headers = {k.decode().lower(): v.decode() for k, v in start["headers"]}
+    assert start["status"] == 500
+    assert "x-trace-id" in headers
+    assert len(headers["x-trace-id"]) == 32
+
+    assert len(sentry_events) == 1
+    assert sentry_events[0]["tags"]["trace_id"] == headers["x-trace-id"]
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "otel_exporter_otlp_timeout",
+        "otel_bsp_max_queue_size",
+        "otel_bsp_max_export_batch_size",
+        "otel_bsp_schedule_delay",
+    ],
+)
+def test_settings_rejects_non_positive_otel_limits(field_name: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings.model_validate({field_name: 0})

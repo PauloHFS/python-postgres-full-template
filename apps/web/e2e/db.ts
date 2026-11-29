@@ -10,18 +10,6 @@ import { backendAvailable } from './helpers'
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)))
 const COMPOSE_FILE = resolve(ROOT, 'docker-compose.yml')
 
-/**
- * O `.env` do repo deixa GRAFANA_ADMIN_PASSWORD vazio e o compose usa
- * `${GRAFANA_ADMIN_PASSWORD:?...}`; sem o fallback do justfile QUALQUER
- * comando compose (inclusive `exec`) falha na interpolação.
- */
-function composeEnv(): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    GRAFANA_ADMIN_PASSWORD: process.env.GRAFANA_ADMIN_PASSWORD || 'validation-only',
-  }
-}
-
 interface RunResult {
   status: number | null
   stdout: string
@@ -32,7 +20,6 @@ interface RunResult {
 function runCompose(args: string[], input?: string): RunResult {
   const result = spawnSync('docker', ['compose', '-f', COMPOSE_FILE, ...args], {
     cwd: ROOT,
-    env: composeEnv(),
     input,
     encoding: 'utf8',
     timeout: 120_000,

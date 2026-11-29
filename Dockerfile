@@ -22,6 +22,10 @@ COPY apps/web/package.json apps/web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --no-audit --no-fund
 COPY apps/web ./
+ARG VITE_SENTRY_DSN=""
+ARG VITE_APP_VERSION=""
+ENV VITE_SENTRY_DSN=${VITE_SENTRY_DSN} \
+    VITE_APP_VERSION=${VITE_APP_VERSION}
 RUN npm run build
 
 # ---- Stage 2: dependências Python (toolchain só existe aqui) ----------------

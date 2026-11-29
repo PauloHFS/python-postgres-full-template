@@ -268,8 +268,6 @@ jobs:
       # (exit 127), migration que não aplica nem health que não volta. Foi
       # assim que o exit-127 do login shell e o `alembic` quebrado chegaram à main.
       - name: Boot do stack (migrate + api + worker)
-        env:
-          GRAFANA_ADMIN_PASSWORD: validation-only
         run: |
           set -euo pipefail
           cp .env.example .env
@@ -338,6 +336,4 @@ jobs:
         run: cp .env.example .env
 
       - name: Validate compose file
-        env:
-          GRAFANA_ADMIN_PASSWORD: validation-only
         run: docker compose config --quiet

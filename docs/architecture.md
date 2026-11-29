@@ -237,27 +237,36 @@ Quando algum desses virar realidade, é hora de:
 
 ---
 
-## AD-011 · Observability: vendor-agnostic via OTLP + Sentry opcional
+## AD-011 · Observability: vendor-agnostic via OTLP HTTP/Protobuf + Rustrak/Sentry opcional
 
 **Status**: current.
 
-**Context**: o app precisa de tracing/metrics e error tracking sem ficar preso a um
-vendor. Grafana stack é a stack open-source/self-hosted que o usuário pediu.
+**Context**: o app precisa de tracing, métricas, logs e error tracking sem ficar preso a um
+vendor e sem carregar containers locais pesados de observabilidade no `docker-compose.yml`
+da aplicação. A observabilidade central roda fora do repo (stack no homelab `brainiac`:
+Alloy → Tempo/Prometheus/Loki + Rustrak via HTTPS).
 
 **Decision**:
-- `app.core.observability` ativa OTel SDK (FastAPI, SQLAlchemy, logging) quando
-  `OTEL_EXPORTER_OTLP_ENDPOINT` está setado.
-- `app.core.observability` ativa Sentry SDK quando `SENTRY_DSN` está setado.
-- O compose tem um perfil `observability` com OTel Collector + Tempo + Prometheus +
-  Grafana, todos Grafana Labs (free, open source).
-- App nunca importa o vendor diretamente — sempre OTLP/Sentry SDK.
+- `app.core.observability` ativa OTel SDK (FastAPI, SQLAlchemy, logging) exportando
+  traces, métricas e logs via **OTLP HTTP/Protobuf** (`gzip`, headers/Bearer e timeouts
+  curtos) quando `OTEL_EXPORTER_OTLP_ENDPOINT` está setado.
+- `app.core.observability` ativa `sentry-sdk` (compatível com **Rustrak**) quando
+  `SENTRY_DSN` está setado, injetando `trace_id` via `before_send`.
+- No frontend (`@sentry/react`), `VITE_SENTRY_DSN` opcional envia erros de renderização
+  (`ErrorBoundary`) e falhas `5xx`/rede (`src/api/client.ts`) com a tag `trace_id` lida
+  do header `X-Trace-Id`.
+- Não há profile `observability` nem containers de Grafana/Tempo/Prometheus/Collector no
+  `docker-compose.yml`.
+- App nunca importa o vendor diretamente — sempre OTLP HTTP / Sentry SDK.
 
 **Consequences**:
-- Quem prefere Grafana Cloud (SaaS) só aponta `OTEL_EXPORTER_OTLP_ENDPOINT` pra URL deles.
-- Quem prefere Honeycomb/Dynatrace/New Relic: mesmo mecanismo.
-- Sentry self-hosted é **pesado** (Postgres + ClickHouse + Kafka + Snuba) — não cabe
-  no `observability` profile. Se quiser, opera separado.
-- `traces_sample_rate=1.0` por padrão; ajustar em prod com base em volume.
+- O mesmo app envia telemetria por HTTPS para o homelab (`otlp.02092000.xyz` /
+  `rustrak.02092000.xyz`) ou para qualquer collector OTLP HTTP padrão (Grafana Cloud,
+  Honeycomb, etc.).
+- O bundle do frontend nunca recebe `OTLP_INGEST_TOKEN`; apenas o DSN público do Rustrak.
+- Sem `OTEL_EXPORTER_OTLP_ENDPOINT` / `SENTRY_DSN` / `VITE_SENTRY_DSN`, o custo é
+  praticamente zero (no-op).
+- `sentry_traces_sample_rate` tem default `0.0` porque os traces já vão via OTel.
 
 ---
 
@@ -425,13 +434,17 @@ perdia o trace (a fila não carregava contexto), o provider nunca era finalizado
 morriam no container) e a resposta não trazia identificador de trace.
 
 **Decision**:
-- Configuração vem de `Settings` (`otel_exporter_otlp_endpoint`, `otel_traces_sampler`,
-  `otel_sample_ratio` — aceita `OTEL_TRACES_SAMPLER_ARG` —, `sentry_dsn`,
-  `sentry_traces_sample_rate`), **todos com default**: sem endpoint/DSN o tracing é
-  no-op.
-- `Resource` com `service.name`, `service.version`, `deployment.environment` e
-  `service.namespace`; sampler explícito (`always_on`, `always_off`, `traceidratio`,
-  `parentbased_traceidratio` — default parentbased com ratio).
+- Configuração vem de `Settings` (`otel_service_name`, `otel_resource_attributes`,
+  `otel_exporter_otlp_endpoint`, `otel_exporter_otlp_headers`,
+  `otel_exporter_otlp_compression`, `otel_exporter_otlp_timeout`,
+  `otel_bsp_max_queue_size`, `otel_bsp_max_export_batch_size`, `otel_bsp_schedule_delay`,
+  `otel_traces_sampler`, `otel_sample_ratio` — aceita `OTEL_TRACES_SAMPLER_ARG` —,
+  `sentry_dsn`, `sentry_traces_sample_rate`), **todos com default**: sem endpoint/DSN o
+  tracing/logs/métricas é no-op.
+- `Resource` com `service.name` (`OTEL_SERVICE_NAME` ou `app_name`), `service.version`,
+  `deployment.environment`, `service.namespace` e atributos extras de
+  `OTEL_RESOURCE_ATTRIBUTES`; sampler explícito (`always_on`, `always_off`,
+  `traceidratio`, `parentbased_traceidratio` — default parentbased com ratio).
 - Propagador W3C composto (`tracecontext` + `baggage`) instalado sempre, mesmo sem
   exporter, para que `traceparent` de entrada alimente logs e spans manuais.
 - Correlação log↔span: processor structlog `add_trace_context` anexa `trace_id`/`span_id`
@@ -1273,10 +1286,8 @@ entregar uma imagem com trilha verificável.
   spdxjson`), com `persist-credentials: false` no checkout.
 - Permissões mínimas: `contents: read` no workflow e, no job de publicação,
   `packages: write` + `id-token: write` (OIDC keyless). O SBOM também sobe como artifact.
-- `just ci` valida o compose, que interpola `${GRAFANA_ADMIN_PASSWORD:?...}`. O gate
-  materializa um `.env` a partir do `.env.example` se preciso e injeta
-  `GRAFANA_ADMIN_PASSWORD=validation-only` quando a variável está ausente/vazia; a senha
-  real só é exigida ao subir o stack de observability de verdade.
+- `just ci` valida o compose, materializando um `.env` temporário a partir do `.env.example`
+  se preciso (o `docker-compose.yml` não depende mais de variáveis de Grafana local).
 
 **Consequences**:
 - Um tag retarget não muda silenciosamente o que roda no CI; atualizar action exige trocar
@@ -1285,8 +1296,7 @@ entregar uma imagem com trilha verificável.
   estática no repositório.
 - O piso `moderate` no CI é mais estrito que o `high` local; a divergência é intencional
   (CI é a barreira final).
-- O compose (inclusive o stack de observability) é validado no `just ci` com um valor de
-  validação para `GRAFANA_ADMIN_PASSWORD`, sem exigir a senha real na invocação.
+- O compose é validado no `just ci` sem exigir credenciais extras de observabilidade local.
 
 ---
 
@@ -1389,7 +1399,7 @@ AD-032 (proxy confiável) continuam vigentes; esta ADR as conecta ao caminho de 
   bucket (ou a aceitar IP forjado), sem erro no boot.
 
 **Rejeitados**:
-- **Monólito em compose único no Coolify com múltiplos satélites**: acoplar Postgres, aplicação e serviços de terceiros (GrowthBook, Mautic, Listmonk, OpenObserver) num único Compose faz com que qualquer rebuild da app reinicie ou ameace o banco e os satélites. Para ecossistemas com múltiplos serviços, o modelo adotado é o **Deploy Modular** (`docs/deploy.md`): PostgreSQL como resource Database nativo (com backups S3/R2 nativos), API e Worker como Applications via Dockerfile e migrations manuais sob demanda. O `docker-compose.yml` da raiz fica mantido para o desenvolvimento local e validação em CI.
+- **Monólito em compose único no Coolify com múltiplos satélites**: acoplar Postgres, aplicação e serviços de terceiros (GrowthBook, Mautic, Listmonk) num único Compose faz com que qualquer rebuild da app reinicie ou ameace o banco e os satélites. Para ecossistemas com múltiplos serviços, o modelo adotado é o **Deploy Modular** (`docs/deploy.md`): PostgreSQL como resource Database nativo (com backups S3/R2 nativos), API e Worker como Applications via Dockerfile e migrations manuais sob demanda. O `docker-compose.yml` da raiz fica mantido para o desenvolvimento local e validação em CI.
 - Caddy ou `cloudflared` **dentro** do compose: o proxy é do Coolify ou da Cloudflare; o repo
   não mantém um segundo caminho de borda.
 - TLS no uvicorn: a app não tem nem deve ter material de chave; o certificado é do proxy.
@@ -1397,7 +1407,7 @@ AD-032 (proxy confiável) continuam vigentes; esta ADR as conecta ao caminho de 
 - Servir o `dist/` pelo proxy: a app continua servindo o SPA e a API na mesma origem (AD-005).
 
 **Checklist de validação (quando o Docker puder rodar)**:
-1. `docker compose build` e `docker compose up -d` com `GRAFANA_ADMIN_PASSWORD` definida.
+1. `docker compose build` e `docker compose up -d`.
 2. `docker compose run --rm migrate` (ou o one-shot do compose) contra um Postgres real:
    `alembic upgrade head` aplica sem erro.
 3. `just e2e-full` contra a SPA servida pela API em `:8000`.

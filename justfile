@@ -5,37 +5,30 @@
 
 set dotenv-load
 
-# A interpolação do Compose é global: sem GRAFANA_ADMIN_PASSWORD o `docker compose`
-# recusa QUALQUER comando (até `down` e `psql`), mesmo sem o profile observability.
-# Estes recipes usam um valor de validação quando a variável não existe no ambiente
-# (o valor real continua valendo quando está setado). `up-obs` NÃO usa o fallback:
-# subir o Grafana exige senha de verdade.
-compose_env := 'GRAFANA_ADMIN_PASSWORD="${GRAFANA_ADMIN_PASSWORD:-validation-only}"'
-
 default:
     @just --list
 
 # Sobe Postgres + API + worker pela primeira vez
 init:
-    {{compose_env}} docker compose up -d --build
+    docker compose up -d --build
     @echo "Aguardando Postgres..."
-    @{{compose_env}} docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+    @docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 
 # Sobe toda a stack
 up:
-    {{compose_env}} docker compose up -d --build
+    docker compose up -d --build
 
 # Derruba a stack (mantém volumes)
 down:
-    {{compose_env}} docker compose down
+    docker compose down
 
 # Derruba a stack e APAGA volumes (CUIDADO)
 down-v:
-    {{compose_env}} docker compose down -v
+    docker compose down -v
 
 # Tail dos logs
 logs:
-    {{compose_env}} docker compose logs -f --tail=100
+    docker compose logs -f --tail=100
 
 # Instala deps Python (uv sync a partir de pyproject.toml + uv.lock)
 api-install:
@@ -110,10 +103,6 @@ ci:
     @echo "==> schema"    && just check-schema
     @echo "==> compose"   && just validate-compose
 
-# Sobe a stack + Grafana/Tempo/Prometheus (profile observability)
-up-obs:
-    docker compose --profile observability up -d
-
 # Typecheck do frontend (separado porque o nome bate com `typecheck` do backend)
 web-typecheck:
     cd apps/web && npm run typecheck
@@ -132,16 +121,14 @@ web-lint-fix:
 
 # Confirma que o compose continua válido. Sem .env, materializa um a partir do
 # .env.example (nunca sobrescreve um .env existente) — `env_file: .env` é
-# obrigatório. GRAFANA_ADMIN_PASSWORD vira valor de validação se ausente/vazio,
-# porque a interpolação do Compose é global mesmo sem o profile observability.
-# Valida o compose de prod (`-f docker-compose.yml`, sem porta publicada no host)
-# e o config mesclado com o override local.
+# obrigatório. Valida o compose de prod (`-f docker-compose.yml`, sem porta
+# publicada no host) e o config mesclado com o override local.
 validate-compose:
     @tmp=""; \
     if [ ! -f .env ]; then cp .env.example .env; tmp=1; fi; \
     trap '[ -n "$tmp" ] && rm -f .env' EXIT INT TERM; \
-    GRAFANA_ADMIN_PASSWORD="${GRAFANA_ADMIN_PASSWORD:-validation-only}" docker compose -f docker-compose.yml config --quiet && \
-    GRAFANA_ADMIN_PASSWORD="${GRAFANA_ADMIN_PASSWORD:-validation-only}" docker compose config --quiet
+    docker compose -f docker-compose.yml config --quiet && \
+    docker compose config --quiet
 
 # Instala deps Node
 web-install:
@@ -180,9 +167,9 @@ e2e-mock:
 # A porta :8000 vem do docker-compose.override.yml local (o compose de prod
 # não publica porta no host). O CI roda `just e2e-mock`, sem stack.
 e2e-passkey:
-    {{compose_env}} docker compose up -d
+    docker compose up -d
     @for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/api/v1/healthz >/dev/null 2>&1 && exit 0; sleep 2; done; echo "API nao respondeu /api/v1/healthz em 60s" >&2; exit 1
-    cd apps/web && GRAFANA_ADMIN_PASSWORD="${GRAFANA_ADMIN_PASSWORD:-validation-only}" npm run e2e -- e2e/passkey.spec.ts; code=$?; {{compose_env}} docker compose down; exit $code
+    cd apps/web && npm run e2e -- e2e/passkey.spec.ts; code=$?; docker compose down; exit $code
 
 # Sobe a stack e roda E2E contra a SPA servida pela API em :8000 (sobe e desce o compose)
 # A porta :8000 vem do docker-compose.override.yml local (o compose de prod
@@ -191,10 +178,10 @@ e2e-passkey:
 # spec de job precisa de um superuser. E2E_ADMIN_EMAIL/E2E_ADMIN_PASSWORD
 # sobrescrevem os defaults (o seed e o spec usam os mesmos).
 e2e-full:
-    {{compose_env}} docker compose up -d --build
+    docker compose up -d --build
     @for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/api/v1/healthz >/dev/null 2>&1 && exit 0; sleep 2; done; echo "API nao respondeu /api/v1/healthz em 60s" >&2; exit 1
-    {{compose_env}} docker compose exec -T api python -m app.cli create-user "${E2E_ADMIN_EMAIL:-e2e-admin@example.com}" "${E2E_ADMIN_PASSWORD:-e2e-admin-password-123}" "E2E Admin" --superuser
-    cd apps/web && GRAFANA_ADMIN_PASSWORD="${GRAFANA_ADMIN_PASSWORD:-validation-only}" E2E_BASE_URL=http://localhost:8000 E2E_ADMIN_EMAIL="${E2E_ADMIN_EMAIL:-e2e-admin@example.com}" E2E_ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-e2e-admin-password-123}" npm run e2e; code=$?; if [ $code -eq 0 ]; then just e2e-passkey; code=$?; fi; {{compose_env}} docker compose down; exit $code
+    docker compose exec -T api python -m app.cli create-user "${E2E_ADMIN_EMAIL:-e2e-admin@example.com}" "${E2E_ADMIN_PASSWORD:-e2e-admin-password-123}" "E2E Admin" --superuser
+    cd apps/web && E2E_BASE_URL=http://localhost:8000 E2E_ADMIN_EMAIL="${E2E_ADMIN_EMAIL:-e2e-admin@example.com}" E2E_ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-e2e-admin-password-123}" npm run e2e; code=$?; if [ $code -eq 0 ]; then just e2e-passkey; code=$?; fi; docker compose down; exit $code
 
 # Abre a web UI do Mailpit (precisa do compose up)
 mail:
@@ -202,15 +189,15 @@ mail:
 
 # Abre psql dentro do container
 psql:
-    {{compose_env}} docker compose exec -T postgres psql -U $POSTGRES_USER -d $POSTGRES_DB
+    docker compose exec -T postgres psql -U $POSTGRES_USER -d $POSTGRES_DB
 
 # psql através do pooler (pgbouncer). Admin/sessão continuam no `psql` direto.
 psql-pooler:
-    {{compose_env}} docker compose exec -T -e PGPASSWORD="$POSTGRES_PASSWORD" postgres psql -h pgbouncer -p 6432 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+    docker compose exec -T -e PGPASSWORD="$POSTGRES_PASSWORD" postgres psql -h pgbouncer -p 6432 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 
 # Lista extensões instaladas
 psql-extensions:
-    {{compose_env}} docker compose exec -T postgres psql -U $POSTGRES_USER -d $POSTGRES_DB -c "\dx"
+    docker compose exec -T postgres psql -U $POSTGRES_USER -d $POSTGRES_DB -c "\dx"
 
 # Dispara um backup pontual para o R2
 backup-now:
@@ -222,8 +209,8 @@ backup-ls:
 
 # Prova de restauracao (backup -> restore -> verificacao) dentro do container `postgres`
 test-restore:
-    {{compose_env}} docker compose up -d --wait postgres
-    {{compose_env}} docker compose run --rm --no-deps --entrypoint bash \
+    docker compose up -d --wait postgres
+    docker compose run --rm --no-deps --entrypoint bash \
         -v "$PWD:/repo:ro" -w /repo \
         -e ENV_FILE=/dev/null \
         -e POSTGRES_HOST=postgres -e POSTGRES_PORT=5432 \

@@ -16,7 +16,13 @@ from contextlib import AsyncExitStack, suppress
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.core.logging import get_logger
-from app.core.observability import setup_metrics, setup_tracing, shutdown_tracing
+from app.core.observability import (
+    setup_logs,
+    setup_metrics,
+    setup_sentry,
+    setup_tracing,
+    shutdown_tracing,
+)
 from app.jobs.app import app
 from app.jobs.metrics import queue_metrics_collector_loop
 
@@ -35,9 +41,11 @@ async def _open_app(stack: AsyncExitStack) -> None:
 
 
 async def main() -> None:
-    log.info("worker iniciando", queues="*")
+    setup_sentry()
     setup_tracing()
     setup_metrics()
+    setup_logs()
+    log.info("worker iniciando", queues="*")
     metrics_task: asyncio.Task[None] | None = None
     try:
         async with AsyncExitStack() as stack:

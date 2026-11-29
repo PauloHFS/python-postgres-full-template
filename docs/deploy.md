@@ -14,7 +14,7 @@ O repositório serve **HTTP puro**. **TLS é requisito de deployment**: coloque 
 - **Fail-fast de configuração**: com `APP_ENV=prod` o boot aborta se `SECRET_KEY` ainda for o default (ou tiver <32 chars), se `COOKIE_SECURE=false` ou se `WEB_ORIGIN` não começar com `https://`. Config impossível não sobe.
 - **Proxy confiável**: `FORWARDED_ALLOW_IPS` deve listar **só** os IPs/redes do seu proxy (default `127.0.0.1`). **Nunca use `*`**: qualquer cliente forjaria `X-Forwarded-For` e ganharia um bucket novo de rate limit. No Coolify o Traefik tem IP dinâmico na rede do recurso: use `172.16.0.0/12`, nunca o IP exato.
 - **Postgres isolado ou gerenciado**: com o Postgres nativo do Coolify ou provider gerenciado (Neon/RDS), defina `DB_SSLMODE` se exigido. A baseline não exige `uuid-ossp` (usa `gen_random_uuid()`) e trata `pg_cron` como opcional (RDS/Aurora/Cloud SQL sobem sem ela; a limpeza periódica fica com o operador). `citext` continua obrigatória.
-- **Observability / Métricas**: A aplicação exporta OTLP padrão (`OTEL_EXPORTER_OTLP_ENDPOINT`). Em produção, a stack de monitoramento (Grafana ou OpenObserver) roda como um serviço satélite compartilhado, e sua app apenas envia os dados para ela.
+- **Observability / Métricas (Modo B)**: A aplicação exporta traces, métricas e logs via **OTLP HTTP/Protobuf** (`OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.02092000.xyz`) com `gzip` + `Authorization: Bearer` e timeouts curtos, além de error tracking no **Rustrak** (`SENTRY_DSN` no backend e build-arg `VITE_SENTRY_DSN` no frontend). O endpoint `/api/v1/healthz` atende o Blackbox Exporter externo.
 - **Mailpit**: fica restrito ao dev local (`just up` ou `--profile dev`). Em produção, use qualquer SMTP relay (Resend, SES, Postmark, Brevo, etc.).
 - **Docs desligados**: em prod `/api/docs`, `/api/redoc` e `/api/openapi.json` não existem. HSTS e CSP só são aplicados em prod.
 - **Backup**: em produção modular, o backup é configurado diretamente no recurso do Banco de Dados no Coolify (S3/Cloudflare R2).
@@ -24,13 +24,13 @@ O repositório serve **HTTP puro**. **TLS é requisito de deployment**: coloque 
 
 ## Deploy Modular no Coolify: Dockerfile / Docker Image (Modelo Recomendado em Produção)
 
-Para produção, especialmente com múltiplos serviços satélites (**GrowthBook**, **Mautic**, **Listmonk**, **OpenObserver**), o modelo oficial e desacoplado é:
+Para produção, especialmente com múltiplos serviços satélites (**GrowthBook**, **Mautic**, **Listmonk**), o modelo oficial e desacoplado é:
 
 - **PostgreSQL**: Recurso de Banco nativo no Coolify (com backup agendado para S3/R2 e zero risco de restart durante deploys do app).
 - **API (Web SPA + FastAPI)**: Recurso do tipo **Application** usando o `Dockerfile` do repositório (ou puxando a imagem pronta do GHCR).
 - **Worker (Procrastinate)**: Segundo recurso do tipo **Application** apontando para o mesmo repo/imagem, apenas mudando o comando de inicialização.
 - **Migrations manuais**: Controle total de quando rodar DDL/schema upgrades, sem surpresas e sem lock automático no boot.
-- **Satélites**: GrowthBook, Mautic, Listmonk, OpenObserver / OTel rodando cada um no seu próprio recurso.
+- **Satélites**: GrowthBook, Mautic, Listmonk rodando cada um no seu próprio recurso, enquanto a observabilidade envia por HTTPS para o homelab (`otlp.02092000.xyz` / `rustrak.02092000.xyz`).
 
 ### 1. Provisionar o Banco de Dados (PostgreSQL)
 
@@ -121,7 +121,7 @@ Com o banco de dados e a aplicação isolados, você não quer que cada push na 
    DATABASE_URL="postgresql+asyncpg://app:senha@ip-ou-tailscale:5432/app" just api-migrate
    ```
 
-### 5. Integrando com Satélites (GrowthBook, Mautic, Listmonk, OpenObserver) e Rede
+### 5. Integrando com Satélites (GrowthBook, Mautic, Listmonk) e Observabilidade Modo B
 
 No Coolify, você **não precisa (e nem deve) declarar rede em nenhum arquivo compose**. O Coolify gerencia isso nativamente na infraestrutura:
 
@@ -129,14 +129,20 @@ No Coolify, você **não precisa (e nem deve) declarar rede em nenhum arquivo co
 - **Resolução de nomes**: Os containers se enxergam pelo **nome do recurso / container_name** (ou UUID interno gerado pelo Coolify). Por exemplo, se seu banco se chama `app-postgres`, a API o acessa diretamente via `app-postgres:5432`.
 - **Configuração na UI**: Em qualquer recurso, na aba **Settings / Advanced**, você pode ver ou trocar a rede Docker vinculada (Network), sem encostar em nenhum arquivo `.yml`.
 
-#### OpenTelemetry + OpenObserver
-1. Crie um Resource no Coolify para o **OpenObserver** (usando imagem oficial `public.ecr.aws/zinclabs/openobserver:latest`).
-2. Defina porta web (ex: `5080`) e configure o domínio (ex: `https://logs.seu-dominio.com`).
-3. Na aplicação principal (`app`), adicione nas variáveis de ambiente:
+#### Observabilidade Modo B (`otlp.02092000.xyz` + `rustrak.02092000.xyz`)
+1. Na API e no Worker no Coolify, configure as variáveis de ambiente:
    ```dotenv
-   OTEL_EXPORTER_OTLP_ENDPOINT=http://openobserver:5080/api/default
-   OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic <token-base64>
+   OTEL_SERVICE_NAME=meu-projeto-api
+   OTEL_RESOURCE_ATTRIBUTES=deployment.environment=production
+   OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.02092000.xyz
+   OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <OTLP_INGEST_TOKEN>
+   OTEL_EXPORTER_OTLP_COMPRESSION=gzip
+   OTEL_EXPORTER_OTLP_TIMEOUT=5000
+   SENTRY_DSN=https://<CHAVE_BACKEND>@rustrak.02092000.xyz/<PROJECT_ID>
+   SENTRY_TRACES_SAMPLE_RATE=0.0
    ```
+2. Para o frontend React reportar erros ao Rustrak (`@sentry/react`), passe `VITE_SENTRY_DSN` e `VITE_APP_VERSION` como **build arguments** do `Dockerfile` na aplicação da API (e nunca passe `OTLP_INGEST_TOKEN` como variável `VITE_*`).
+3. No `brainiac`, aponte o Blackbox Exporter para `https://app.seu-dominio.com/api/v1/healthz` (ver [operacoes.md](operacoes.md)).
 
 #### Listmonk (E-mail Marketing / Newsletters)
 1. Suba o template do Listmonk no Coolify (ou Application com a imagem `listmonk/listmonk:latest`).

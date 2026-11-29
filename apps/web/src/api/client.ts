@@ -5,13 +5,17 @@
  * - parseia JSON quando há body
  */
 
+import { captureApiError } from '../lib/sentry'
+
 export class ApiError extends Error {
   status: number
   body: unknown
-  constructor(status: number, message: string, body?: unknown) {
+  traceId: string | null
+  constructor(status: number, message: string, body?: unknown, traceId: string | null = null) {
     super(message)
     this.status = status
     this.body = body
+    this.traceId = traceId
   }
 }
 
@@ -32,13 +36,28 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     init.body = JSON.stringify(opts.body)
   }
 
-  const res = await fetch(path, init)
+  let res: Response
+  try {
+    res = await fetch(path, init)
+  } catch (err) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError'
+    if (!isAbort) {
+      captureApiError(err, undefined, null)
+    }
+    throw err
+  }
+
+  const traceId = res.headers.get('x-trace-id')
   const text = await res.text()
   const parsed: unknown = text ? safeJson(text) : undefined
 
   if (!res.ok) {
     const detail = detailOf(parsed) ?? `HTTP ${res.status}`
-    throw new ApiError(res.status, detail, parsed)
+    const apiError = new ApiError(res.status, detail, parsed, traceId)
+    if (res.status >= 500) {
+      captureApiError(apiError, res.status, traceId)
+    }
+    throw apiError
   }
 
   return parsed as T

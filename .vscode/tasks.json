@@ -16,13 +16,6 @@
       "presentation": { "reveal": "always", "panel": "shared" }
     },
     {
-      "label": "up + observability (grafana/tempo/prometheus)",
-      "type": "shell",
-      "command": "just up-obs",
-      "problemMatcher": [],
-      "presentation": { "reveal": "always", "panel": "shared" }
-    },
-    {
       "label": "down: docker compose down",
       "type": "shell",
       "command": "just down",

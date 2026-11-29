@@ -37,7 +37,7 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 │   │   │   │                 dead-letters (list/retry/discard), db-status
 │   │   │   └── main.py       FastAPI app
 │   │   ├── migrations/       alembic (1 arquivo: 0001_initial_schema.py)
-│   │   └── tests/            pytest (169 testes)
+│   │   └── tests/            pytest (210 testes)
 │   └── web/                  React SPA (Vite)
 │       ├── e2e/              Playwright specs
 │       ├── src/
@@ -50,10 +50,7 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 │   ├── entrypoint.sh         decide api|worker, roda migrations
 │   ├── backup.sh             pg_dump -> R2
 │   ├── check-schema-sync.sh  pre-commit: diff schema.d.ts vs backend
-│   ├── postgres-init/01-extensions.sql
-│   ├── otel-collector.yaml   (profile observability)
-│   ├── tempo.yaml
-│   └── prometheus.yml
+│   └── postgres-init/01-extensions.sql
 ├── docs/
 │   ├── architecture.md       ADRs
 │   ├── auth.md               auth, 2FA e auditoria
@@ -63,7 +60,7 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 │   ├── postgres.md           tabelas, extensões e filas
 │   └── tuning.md             dimensionamento e knobs por RAM
 ├── Dockerfile                multi-stage (Node build + Python runtime)
-├── docker-compose.yml        postgres + migrate + api + worker (dev: mailpit · observability)
+├── docker-compose.yml        postgres + pgbouncer + migrate + api + worker (dev: mailpit)
 ├── docker-compose.override.yml  só dev local: publica 127.0.0.1:8000 e :5432
 ├── justfile                  atalhos de DX
 ├── .env.example              template de variáveis
@@ -268,10 +265,10 @@ Siga este passo a passo cronológico para subir um novo projeto a partir deste t
 
 ---
 
-### Fase 3: Conectar os Satélites (Pela Rede Interna do Coolify)
-- [ ] **OpenObserver / OpenTelemetry**:
-  - Suba o container do OpenObserver no Coolify.
-  - Na aplicação `app`, defina `OTEL_EXPORTER_OTLP_ENDPOINT=http://openobserver:5080/api/default`.
+### Fase 3: Conectar Observabilidade (Modo B) e Satélites
+- [ ] **Observabilidade Modo B (`brainiac`)**:
+  - Na aplicação `app` (e `app-worker`), defina `OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp.02092000.xyz`, `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <OTLP_INGEST_TOKEN>` e `SENTRY_DSN` (Rustrak backend).
+  - No build da imagem (`Dockerfile`), passe `VITE_SENTRY_DSN` (Rustrak frontend) como `--build-arg`. Ver [operacoes.md](docs/operacoes.md).
 - [ ] **Listmonk / GrowthBook / Mautic**:
   - Suba cada ferramenta como um recurso separado no Coolify.
   - Se for usar o mesmo PostgreSQL, entre no terminal do banco (`app-postgres`) e crie bases isoladas:
@@ -318,7 +315,7 @@ Quando você for usar este template para criar um novo produto/projeto (ex: `meu
 - **Toolchain do front**: Node 24 com **fonte única** em `.node-version` (o mise, o Docker via build-arg e o CI via `node-version-file`) leem dele; `engines` + `engine-strict` no `package.json` derrubam a install com Node antigo. Tailwind 4 é **CSS-first**: o tema vive em `@theme` no `src/index.css` e as classes do design system em `@utility` — não existe `tailwind.config.js` nem `postcss.config.js`.
 - **Segredos**: NUNCA comitar `.env`. Em prod, monte via secret manager do orquestrador.
 - **Logs**: `structlog` JSON em prod, console em dev (stderr pra não poluir stdout).
-- **Tests**: `just test` roda a suite de 169 testes. Tudo que não precisa de DB.
+- **Tests**: `just test` roda a suite de 210 testes. Tudo que não precisa de DB.
 - **E2E**: `just e2e-mock` roda só os cenários mockados (`page.route`, sem API/DB — é o que o CI roda); `just e2e` roda a suíte inteira pulando o que precisa de backend; `just e2e-full` sobe o stack e roda contra a SPA servida pela API em `:8000` (semeia um superuser determinístico, porque `POST /users/enqueue-email` é superuser-only).
 
 ---
