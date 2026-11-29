@@ -12,7 +12,7 @@ import { generateTotp, RFC6238_VECTOR } from './totp'
  */
 
 // Default de `SESSION_COOKIE_NAME` (Settings); o stack e2e não sobrescreve.
-const SESSION_COOKIE = 'lm_session'
+const SESSION_COOKIE = 'app_session'
 
 async function submitCredentials(page: Page, email: string, password: string): Promise<void> {
   await page.goto('/login')

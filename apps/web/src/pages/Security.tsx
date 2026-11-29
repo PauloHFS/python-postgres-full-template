@@ -1,11 +1,22 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import QRCode from 'qrcode'
 import type { FormEvent } from 'react'
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 
 import { ApiError } from '../api/client'
 import { AuthApi, TwoFactorApi, UsersApi } from '../api/endpoints'
-import type { PasskeyItemOut, PasskeyRegisterIn } from '../api/types'
+import {
+  queryKeys,
+  useAppConfigQuery,
+  useSessionsQuery,
+  useTwoFactorStatusQuery,
+} from '../api/queries'
+import type { PasskeyRegisterIn } from '../api/types'
+import { Alert } from '../components/ui/Alert'
+import { Badge } from '../components/ui/Badge'
+import { ConfirmDialog } from '../components/ui/ConfirmDialog'
+import { PasswordConfirmModal } from '../components/ui/PasswordConfirmModal'
 import { useAuth } from '../lib/auth'
 import { bytesToBase64Url } from '../lib/base64'
 import { humanizeError } from '../lib/errors'
@@ -14,24 +25,37 @@ import { toRegistrationOptions } from '../lib/webauthn'
 
 type Stage = 'idle' | 'scanning' | 'enabled'
 type CopyStatus = 'idle' | 'copied' | 'failed'
+type StepUpAction =
+  | { kind: 'totp-disable' }
+  | { kind: 'totp-regenerate' }
+  | { kind: 'totp-reconfigure' }
+  | { kind: 'passkey-delete'; id: string; name: string }
+  | null
 
 /**
  * Página de Segurança:
  * - Status e gestão de TOTP (ativar, desativar, regenerar recovery codes)
  * - Registro, listagem e remoção de Passkeys (WebAuthn)
+ * - Gestão de sessões ativas
  * - Alteração de senha
  * - Exclusão da própria conta
  */
 export function Security() {
   const { user, logout } = useAuth()
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
 
-  const [stage, setStage] = useState<Stage>('idle')
-  const [totpEnabled, setTotpEnabled] = useState(false)
-  const [recoveryRemaining, setRecoveryRemaining] = useState(0)
-  const [passkeys, setPasskeys] = useState<PasskeyItemOut[]>([])
+  const statusQuery = useTwoFactorStatusQuery(Boolean(user))
+  const sessionsQuery = useSessionsQuery(Boolean(user))
+  const appConfigQuery = useAppConfigQuery()
+
+  const totpEnabled = statusQuery.data?.totp_enabled ?? false
+  const recoveryRemaining = statusQuery.data?.recovery_codes_remaining ?? 0
+  const passkeys = statusQuery.data?.passkeys ?? []
+  const sessions = sessionsQuery.data ?? []
+
+  const [scanning, setScanning] = useState(false)
   const [passkeyName, setPasskeyName] = useState('')
-
   const [secret, setSecret] = useState<string>('')
   const [qrDataUrl, setQrDataUrl] = useState<string>('')
   const [code, setCode] = useState('')
@@ -42,6 +66,13 @@ export function Security() {
   const [copyStatus, setCopyStatus] = useState<CopyStatus>('idle')
   const [savedCodes, setSavedCodes] = useState(false)
 
+  // Modais acessíveis (step-up auth e confirmações destrutivas)
+  const [stepUpAction, setStepUpAction] = useState<StepUpAction>(null)
+  const [stepUpError, setStepUpError] = useState<string | null>(null)
+  const [stepUpBusy, setStepUpBusy] = useState(false)
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false)
+  const [confirmRevokeOthers, setConfirmRevokeOthers] = useState(false)
+
   // Troca de senha
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
@@ -50,36 +81,45 @@ export function Security() {
   const [pwdError, setPwdError] = useState<string | null>(null)
   const [pwdSuccess, setPwdSuccess] = useState<string | null>(null)
 
-  const loadStatus = useCallback(async () => {
-    try {
-      const st = await TwoFactorApi.status()
-      setTotpEnabled(st.totp_enabled)
-      setRecoveryRemaining(st.recovery_codes_remaining)
-      setPasskeys(st.passkeys)
-      setStage((prev) => {
-        if (prev === 'scanning') return prev
-        return st.totp_enabled ? 'enabled' : 'idle'
-      })
-    } catch {
-      // Silencioso no mount: os testes E2E mockados que não interceptam /status
-      // continuam vendo o estado inicial ('idle') normalmente.
-    }
-  }, [])
+  const stage: Stage = scanning ? 'scanning' : totpEnabled ? 'enabled' : 'idle'
 
-  useEffect(() => {
-    void loadStatus()
-  }, [loadStatus])
+  const revokeSessionMutation = useMutation({
+    mutationFn: (sessionId: string) => AuthApi.revokeSession(sessionId),
+    onSuccess: async () => {
+      setError(null)
+      setSuccess('Sessão encerrada.')
+      await queryClient.invalidateQueries({ queryKey: queryKeys.auth.sessions })
+    },
+    onError: (err) => {
+      setError(humanizeError(err, 'Não foi possível encerrar a sessão.'))
+    },
+  })
 
-  async function startTotp() {
+  const revokeOthersMutation = useMutation({
+    mutationFn: () => AuthApi.revokeOtherSessions(),
+    onSuccess: async (out) => {
+      setConfirmRevokeOthers(false)
+      setError(null)
+      setSuccess(`${out.revoked} outra(s) sessão(ões) encerrada(s).`)
+      await queryClient.invalidateQueries({ queryKey: queryKeys.auth.sessions })
+    },
+    onError: (err) => {
+      setConfirmRevokeOthers(false)
+      setError(humanizeError(err, 'Não foi possível encerrar as outras sessões.'))
+    },
+  })
+
+  async function startTotp(currentPwd?: string) {
     setError(null)
     setSuccess(null)
     setBusy(true)
     try {
-      const { secret: s, otpauth_uri } = await TwoFactorApi.totpSetup()
+      const body = currentPwd ? { current_password: currentPwd } : undefined
+      const { secret: s, otpauth_uri } = await TwoFactorApi.totpSetup(body)
       setSecret(s)
       const dataUrl = await QRCode.toDataURL(otpauth_uri, { width: 240 })
       setQrDataUrl(dataUrl)
-      setStage('scanning')
+      setScanning(true)
     } catch (err) {
       setError(humanizeError(err))
     } finally {
@@ -100,12 +140,12 @@ export function Security() {
         return
       }
       setRecoveryCodes(out.recovery_codes)
-      setTotpEnabled(true)
-      setRecoveryRemaining(out.recovery_codes.length)
       setCopyStatus('idle')
       setSavedCodes(false)
-      setStage('enabled')
+      setScanning(false)
+      setCode('')
       setSuccess('2FA ativado. Guarde os códigos de recuperação abaixo.')
+      await queryClient.invalidateQueries({ queryKey: queryKeys.twofa.status })
     } catch (err) {
       if (err instanceof ApiError && [400, 401, 422].includes(err.status)) {
         setError('Código inválido ou expirado.')
@@ -117,42 +157,40 @@ export function Security() {
     }
   }
 
-  async function handleDisableTotp() {
-    if (busy) return
+  async function handleStepUpConfirm(password: string) {
+    if (!stepUpAction || stepUpBusy) return
+    setStepUpError(null)
     setError(null)
     setSuccess(null)
-    setBusy(true)
+    setStepUpBusy(true)
     try {
-      await TwoFactorApi.totpDisable()
-      setTotpEnabled(false)
-      setRecoveryCodes([])
-      setRecoveryRemaining(0)
-      setCode('')
-      setStage('idle')
-      setSuccess('Autenticador TOTP desativado.')
+      if (stepUpAction.kind === 'totp-disable') {
+        await TwoFactorApi.totpDisable({ current_password: password })
+        setRecoveryCodes([])
+        setCode('')
+        setScanning(false)
+        setSuccess('Autenticador TOTP desativado.')
+        await queryClient.invalidateQueries({ queryKey: queryKeys.twofa.status })
+      } else if (stepUpAction.kind === 'totp-regenerate') {
+        const out = await TwoFactorApi.totpRegenerateRecoveryCodes({ current_password: password })
+        setRecoveryCodes(out.recovery_codes)
+        setCopyStatus('idle')
+        setSavedCodes(false)
+        setSuccess('Novos códigos de recuperação gerados. Os anteriores foram invalidados.')
+        await queryClient.invalidateQueries({ queryKey: queryKeys.twofa.status })
+      } else if (stepUpAction.kind === 'totp-reconfigure') {
+        await startTotp(password)
+      } else if (stepUpAction.kind === 'passkey-delete') {
+        await AuthApi.reauth({ current_password: password })
+        await TwoFactorApi.passkeyDelete(stepUpAction.id)
+        setSuccess('Passkey removida.')
+        await queryClient.invalidateQueries({ queryKey: queryKeys.twofa.status })
+      }
+      setStepUpAction(null)
     } catch (err) {
-      setError(humanizeError(err, 'Não foi possível desativar o TOTP.'))
+      setStepUpError(humanizeError(err, 'Senha incorreta ou operação não autorizada.'))
     } finally {
-      setBusy(false)
-    }
-  }
-
-  async function handleRegenerateCodes() {
-    if (busy) return
-    setError(null)
-    setSuccess(null)
-    setBusy(true)
-    try {
-      const out = await TwoFactorApi.totpRegenerateRecoveryCodes()
-      setRecoveryCodes(out.recovery_codes)
-      setRecoveryRemaining(out.recovery_codes.length)
-      setCopyStatus('idle')
-      setSavedCodes(false)
-      setSuccess('Novos códigos de recuperação gerados. Os anteriores foram invalidados.')
-    } catch (err) {
-      setError(humanizeError(err, 'Não foi possível regenerar os códigos.'))
-    } finally {
-      setBusy(false)
+      setStepUpBusy(false)
     }
   }
 
@@ -195,29 +233,13 @@ export function Security() {
       await TwoFactorApi.passkeyRegisterVerify(payload)
       setPasskeyName('')
       setSuccess('Passkey registrada. Use-a no login direto ou como segundo fator.')
-      await loadStatus()
+      await queryClient.invalidateQueries({ queryKey: queryKeys.twofa.status })
     } catch (err) {
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         setError('Registro cancelado pelo usuário.')
       } else {
         setError(humanizeError(err, 'Não foi possível registrar a passkey.'))
       }
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function handleDeletePasskey(id: string) {
-    if (busy) return
-    setError(null)
-    setSuccess(null)
-    setBusy(true)
-    try {
-      await TwoFactorApi.passkeyDelete(id)
-      setPasskeys((prev) => prev.filter((p) => p.id !== id))
-      setSuccess('Passkey removida.')
-    } catch (err) {
-      setError(humanizeError(err, 'Não foi possível remover a passkey.'))
     } finally {
       setBusy(false)
     }
@@ -247,6 +269,7 @@ export function Security() {
       setNewPassword('')
       setConfirmNewPassword('')
       setPwdSuccess('Senha alterada com sucesso.')
+      await queryClient.invalidateQueries({ queryKey: queryKeys.auth.sessions })
     } catch (err) {
       setPwdError(humanizeError(err, 'Senha atual incorreta.'))
     } finally {
@@ -256,13 +279,14 @@ export function Security() {
 
   async function handleDeleteOwnAccount() {
     if (!user || busy) return
-    if (!window.confirm('Tem certeza que deseja excluir sua conta permanentemente?')) return
     setBusy(true)
     try {
       await UsersApi.delete(user.id)
+      setConfirmDeleteAccount(false)
       await logout()
       navigate('/login', { replace: true })
     } catch (err) {
+      setConfirmDeleteAccount(false)
       setError(humanizeError(err, 'Não foi possível excluir sua conta.'))
       setBusy(false)
     }
@@ -278,8 +302,9 @@ export function Security() {
   }
 
   function downloadRecoveryCodes() {
+    const appName = appConfigQuery.data?.app_name ?? 'Aplicação'
     const content = [
-      'Códigos de recuperação — Lean Monorepo',
+      `Códigos de recuperação — ${appName}`,
       '',
       ...recoveryCodes,
       '',
@@ -293,6 +318,41 @@ export function Security() {
     link.click()
     URL.revokeObjectURL(url)
   }
+
+  const stepUpMeta = (() => {
+    if (!stepUpAction) {
+      return { title: '', description: '', confirmLabel: 'Confirmar' }
+    }
+    if (stepUpAction.kind === 'totp-disable') {
+      return {
+        title: 'Desativar autenticador TOTP',
+        description: 'Confirme sua senha atual para remover a exigência de TOTP da sua conta.',
+        confirmLabel: 'Desativar TOTP',
+      }
+    }
+    if (stepUpAction.kind === 'totp-regenerate') {
+      return {
+        title: 'Gerar novos códigos de recuperação',
+        description:
+          'Todos os códigos de recuperação atuais serão invalidados após confirmar sua senha.',
+        confirmLabel: 'Gerar novos códigos',
+      }
+    }
+    if (stepUpAction.kind === 'totp-reconfigure') {
+      return {
+        title: 'Reconfigurar autenticador TOTP',
+        description: 'Confirme sua senha atual para gerar um novo segredo TOTP.',
+        confirmLabel: 'Continuar',
+      }
+    }
+    return {
+      title: 'Remover passkey',
+      description: `Confirme sua senha atual para remover "${stepUpAction.name}".`,
+      confirmLabel: 'Remover passkey',
+    }
+  })()
+
+  const otherSessionsCount = sessions.filter((s) => !s.is_current).length
 
   return (
     <main className="mx-auto max-w-2xl space-y-8 p-4 sm:p-6">
@@ -309,9 +369,7 @@ export function Security() {
       <section className="card space-y-4">
         <header className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-semibold">Autenticador (TOTP)</h2>
-          {(stage === 'enabled' || totpEnabled) && (
-            <span className="text-sm font-medium text-green-700">Ativado ✓</span>
-          )}
+          {(stage === 'enabled' || totpEnabled) && <Badge variant="success">Ativado ✓</Badge>}
         </header>
 
         {stage === 'idle' && (
@@ -419,15 +477,9 @@ export function Security() {
                     Baixar .txt
                   </button>
                 </div>
-                {copyStatus === 'copied' && (
-                  <p role="status" className="text-sm text-green-700">
-                    Códigos copiados.
-                  </p>
-                )}
+                {copyStatus === 'copied' && <Alert variant="success">Códigos copiados.</Alert>}
                 {copyStatus === 'failed' && (
-                  <p role="alert" className="text-sm text-red-600">
-                    Não foi possível copiar. Use “Baixar .txt”.
-                  </p>
+                  <Alert variant="error">Não foi possível copiar. Use “Baixar .txt”.</Alert>
                 )}
                 <label className="flex min-h-12 items-center gap-2 text-sm text-slate-700">
                   <input
@@ -439,9 +491,7 @@ export function Security() {
                   <span>Salvei os códigos em um local seguro.</span>
                 </label>
                 {savedCodes && (
-                  <p role="status" className="text-sm text-green-700">
-                    Tudo certo. Você pode fechar esta página.
-                  </p>
+                  <Alert variant="success">Tudo certo. Você pode fechar esta página.</Alert>
                 )}
               </div>
             )}
@@ -449,7 +499,10 @@ export function Security() {
             <div className="flex flex-wrap gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => void handleRegenerateCodes()}
+                onClick={() => {
+                  setStepUpError(null)
+                  setStepUpAction({ kind: 'totp-regenerate' })
+                }}
                 disabled={busy}
                 className="btn-ghost"
               >
@@ -457,7 +510,21 @@ export function Security() {
               </button>
               <button
                 type="button"
-                onClick={() => void handleDisableTotp()}
+                onClick={() => {
+                  setStepUpError(null)
+                  setStepUpAction({ kind: 'totp-reconfigure' })
+                }}
+                disabled={busy}
+                className="btn-ghost"
+              >
+                Reconfigurar TOTP
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStepUpError(null)
+                  setStepUpAction({ kind: 'totp-disable' })
+                }}
                 disabled={busy}
                 className="btn-ghost text-red-600 hover:bg-red-50"
               >
@@ -494,7 +561,10 @@ export function Security() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => void handleDeletePasskey(pk.id)}
+                  onClick={() => {
+                    setStepUpError(null)
+                    setStepUpAction({ kind: 'passkey-delete', id: pk.id, name: pk.name })
+                  }}
                   disabled={busy}
                   className="btn-ghost text-xs text-red-600 hover:bg-red-50"
                 >
@@ -526,15 +596,70 @@ export function Security() {
         </div>
       </section>
 
-      {success && (
-        <p role="status" className="text-sm text-green-700">
-          {success}
-        </p>
-      )}
+      <section className="card space-y-4">
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold">Sessões ativas</h2>
+            <p className="text-xs text-slate-500">Dispositivos com sessão ativa na sua conta.</p>
+          </div>
+          {otherSessionsCount > 0 && (
+            <button
+              type="button"
+              disabled={revokeOthersMutation.isPending}
+              onClick={() => setConfirmRevokeOthers(true)}
+              className="btn-ghost text-xs text-red-600 hover:bg-red-50"
+            >
+              Encerrar outras sessões
+            </button>
+          )}
+        </header>
+
+        {sessionsQuery.isLoading ? (
+          <p role="status" className="text-sm text-slate-500">
+            Carregando sessões…
+          </p>
+        ) : sessions.length === 0 ? (
+          <p className="text-sm text-slate-500">Nenhuma sessão ativa listada.</p>
+        ) : (
+          <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
+            {sessions.map((s) => (
+              <li
+                key={s.id}
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="truncate font-medium text-slate-800">
+                      {s.user_agent || 'Navegador desconhecido'}
+                    </span>
+                    {s.is_current && <Badge variant="brand">Atual</Badge>}
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    IP: {s.ip ?? '—'} · Última atividade:{' '}
+                    {new Date(s.last_seen).toLocaleString('pt-BR')}
+                  </p>
+                </div>
+                {!s.is_current && (
+                  <button
+                    type="button"
+                    disabled={revokeSessionMutation.isPending}
+                    onClick={() => revokeSessionMutation.mutate(s.id)}
+                    className="btn-ghost text-xs text-red-600 hover:bg-red-50"
+                  >
+                    Revogar
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {success && <Alert variant="success">{success}</Alert>}
       {error && (
-        <p id="page-error" role="alert" className="text-sm text-red-600">
-          {error}
-        </p>
+        <div id="page-error">
+          <Alert variant="error">{error}</Alert>
+        </div>
       )}
 
       <section className="card space-y-4">
@@ -611,16 +736,8 @@ export function Security() {
               className="input"
             />
           </div>
-          {pwdError && (
-            <p role="alert" className="text-sm text-red-600">
-              {pwdError}
-            </p>
-          )}
-          {pwdSuccess && (
-            <p role="status" className="text-sm text-green-700">
-              {pwdSuccess}
-            </p>
-          )}
+          {pwdError && <Alert variant="error">{pwdError}</Alert>}
+          {pwdSuccess && <Alert variant="success">{pwdSuccess}</Alert>}
           <button type="submit" disabled={pwdBusy} className="btn-primary w-full sm:w-auto">
             {pwdBusy ? 'Salvando…' : 'Atualizar senha'}
           </button>
@@ -636,13 +753,49 @@ export function Security() {
         </header>
         <button
           type="button"
-          onClick={() => void handleDeleteOwnAccount()}
+          onClick={() => setConfirmDeleteAccount(true)}
           disabled={busy}
           className="btn-ghost text-red-600 ring-red-200 hover:bg-red-50"
         >
           Excluir minha conta
         </button>
       </section>
+
+      <PasswordConfirmModal
+        open={stepUpAction !== null}
+        title={stepUpMeta.title}
+        description={stepUpMeta.description}
+        confirmLabel={stepUpMeta.confirmLabel}
+        loading={stepUpBusy}
+        error={stepUpError}
+        onCancel={() => {
+          setStepUpError(null)
+          setStepUpAction(null)
+        }}
+        onConfirm={handleStepUpConfirm}
+      />
+
+      <ConfirmDialog
+        open={confirmRevokeOthers}
+        title="Encerrar outras sessões"
+        description={`Isso desconectará ${otherSessionsCount} outro(s) dispositivo(s), mantendo apenas esta sessão ativa.`}
+        confirmLabel="Encerrar outras sessões"
+        destructive
+        loading={revokeOthersMutation.isPending}
+        onCancel={() => setConfirmRevokeOthers(false)}
+        onConfirm={() => revokeOthersMutation.mutate()}
+      />
+
+      <ConfirmDialog
+        open={confirmDeleteAccount}
+        title="Excluir sua conta"
+        description="Tem certeza que deseja excluir sua conta permanentemente? Esta ação não pode ser desfeita."
+        confirmLabel="Excluir permanentemente"
+        destructive
+        loading={busy}
+        onCancel={() => setConfirmDeleteAccount(false)}
+        onConfirm={handleDeleteOwnAccount}
+      />
     </main>
   )
 }

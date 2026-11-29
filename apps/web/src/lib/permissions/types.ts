@@ -4,8 +4,9 @@
 import type { ActorOut, PolicyOut, RuleOut } from '../../api/types'
 
 export type Action = 'create' | 'read' | 'list' | 'update' | 'delete' | (string & {})
-export type Resource = 'user' | 'email' | (string & {})
+export type Resource = 'user' | 'email' | 'organization' | 'membership' | (string & {})
 export type Role = 'admin' | 'member' | (string & {})
+export type OrgRole = 'owner' | 'admin' | 'member' | (string & {})
 
 export type Scalar = string | number | boolean | null
 

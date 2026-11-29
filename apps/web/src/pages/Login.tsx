@@ -11,7 +11,7 @@ import { bytesToBase64Url } from '../lib/base64'
 import { humanizeError } from '../lib/errors'
 import { toAuthenticationOptions } from '../lib/webauthn'
 
-const LAST_METHOD_KEY = 'lm_last_login_method'
+const LAST_METHOD_KEY = 'app_last_login_method'
 
 function readLastMethod(): string | null {
   try {

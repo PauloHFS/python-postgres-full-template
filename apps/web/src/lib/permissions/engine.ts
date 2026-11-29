@@ -80,6 +80,8 @@ export function matchingRules(
     id: policy.actor.id,
     role: policy.actor.role,
     is_active: true,
+    org_id: policy.actor.org_id ?? null,
+    org_role: policy.actor.org_role ?? null,
   }
   const ctx: EvalContext = {
     actor: actorAttrs,

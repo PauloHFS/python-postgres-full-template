@@ -1,8 +1,18 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 
-import { HealthApi, TwoFactorApi, UsersApi } from '../api/endpoints'
-import type { EnqueueEmailOut, HealthResponse, PasskeyRegisterIn, UserOut } from '../api/types'
+import { AuthApi, OrgsApi, TwoFactorApi, UsersApi } from '../api/endpoints'
+import {
+  queryKeys,
+  useHealthQuery,
+  useOrgsQuery,
+  useTwoFactorStatusQuery,
+  useUsersQuery,
+} from '../api/queries'
+import type { EnqueueEmailOut, PasskeyRegisterIn } from '../api/types'
+import { Alert } from '../components/ui/Alert'
+import { ConfirmDialog } from '../components/ui/ConfirmDialog'
 import { useAuth } from '../lib/auth'
 import { bytesToBase64Url } from '../lib/base64'
 import { humanizeError } from '../lib/errors'
@@ -10,117 +20,90 @@ import { Can, usePermissions } from '../lib/permissions'
 import { toRegistrationOptions } from '../lib/webauthn'
 
 export function Dashboard() {
-  const { user, logout } = useAuth()
-  const { can, canClass } = usePermissions()
+  const { user, logout, refresh: refreshAuth } = useAuth()
+  const { can, canClass, refresh: refreshPermissions } = usePermissions()
   const navigate = useNavigate()
-  const [health, setHealth] = useState<HealthResponse | null>(null)
-  const [healthError, setHealthError] = useState(false)
-  const [enqueueing, setEnqueueing] = useState(false)
+  const queryClient = useQueryClient()
+
+  const canListUsers = canClass('list', 'user')
+  const healthQuery = useHealthQuery()
+  const twoFaQuery = useTwoFactorStatusQuery(Boolean(user))
+  const usersQuery = useUsersQuery(Boolean(user) && canListUsers)
+  const orgsQuery = useOrgsQuery(Boolean(user))
+
   const [enqueueError, setEnqueueError] = useState<string | null>(null)
   const [lastJob, setLastJob] = useState<EnqueueEmailOut | null>(null)
 
-  const [usersList, setUsersList] = useState<UserOut[]>([])
-  const [usersBusy, setUsersBusy] = useState(false)
   const [usersError, setUsersError] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; email: string } | null>(null)
 
-  const [showPasskeyPrompt, setShowPasskeyPrompt] = useState(false)
-  const [passkeyPromptBusy, setPasskeyPromptBusy] = useState(false)
+  const [passkeyPromptDismissed, setPasskeyPromptDismissed] = useState(false)
   const [passkeyPromptMsg, setPasskeyPromptMsg] = useState<string | null>(null)
+  const [verifyFeedback, setVerifyFeedback] = useState<string | null>(null)
+  const [verifyError, setVerifyError] = useState<string | null>(null)
 
-  useEffect(() => {
-    let alive = true
-    TwoFactorApi.status()
-      .then((st) => {
-        if (alive && st.passkeys.length === 0) {
-          setShowPasskeyPrompt(true)
-        }
-      })
-      .catch(() => {
-        // Silencioso para testes E2E mockados que não interceptam /status
-      })
-    return () => {
-      alive = false
-    }
-  }, [])
-
-  useEffect(() => {
-    let alive = true
-    HealthApi.check()
-      .then((h) => {
-        if (alive) setHealth(h)
-      })
-      .catch(() => {
-        if (alive) setHealthError(true)
-      })
-    return () => {
-      alive = false
-    }
-  }, [])
-
-  const loadUsers = useCallback(async () => {
-    if (!canClass('list', 'user')) return
-    setUsersError(null)
-    try {
-      const list = await UsersApi.list()
-      setUsersList(list)
-    } catch {
-      // Silencioso no mount: specs E2E mockados que não interceptam GET /users
-      // continuam testando apenas o card de job sem ruído de alerta.
-    }
-  }, [canClass])
-
-  useEffect(() => {
-    void loadUsers()
-  }, [loadUsers])
-
-  // O RequireAuth garante a sessão; isto é só estreitamento de tipo.
-  if (!user) return null
-
-  async function handleEnqueue() {
-    if (!user) return
-    setEnqueueError(null)
-    setEnqueueing(true)
-    try {
-      const job = await UsersApi.enqueueEmail({
-        to: user.email,
+  const enqueueMutation = useMutation({
+    mutationFn: (email: string) =>
+      UsersApi.enqueueEmail({
+        to: email,
         subject: 'Olá do worker',
         body: 'Job de exemplo — confirme que o worker processou.',
-      })
+      }),
+    onSuccess: (job) => {
+      setEnqueueError(null)
       setLastJob(job)
-    } catch (err) {
+    },
+    onError: (err) => {
       setEnqueueError(humanizeError(err, 'Sua sessão expirou. Entre novamente.'))
-    } finally {
-      setEnqueueing(false)
-    }
-  }
+    },
+  })
 
-  async function handleDeleteUser(targetId: string, targetEmail: string) {
-    if (usersBusy) return
-    if (!window.confirm(`Remover o usuário ${targetEmail}?`)) return
-    setUsersBusy(true)
-    setUsersError(null)
-    try {
-      await UsersApi.delete(targetId)
-      setUsersList((prev) => prev.filter((u) => u.id !== targetId))
-    } catch (err) {
+  const deleteUserMutation = useMutation({
+    mutationFn: (targetId: string) => UsersApi.delete(targetId),
+    onSuccess: async () => {
+      setDeleteTarget(null)
+      setUsersError(null)
+      await queryClient.invalidateQueries({ queryKey: queryKeys.users.list })
+    },
+    onError: (err) => {
+      setDeleteTarget(null)
       setUsersError(humanizeError(err, 'Não foi possível remover o usuário.'))
-    } finally {
-      setUsersBusy(false)
-    }
-  }
+    },
+  })
 
-  async function handleQuickRegisterPasskey() {
-    if (passkeyPromptBusy) return
-    setPasskeyPromptBusy(true)
-    setPasskeyPromptMsg(null)
-    try {
+  const resendVerifyMutation = useMutation({
+    mutationFn: () => AuthApi.resendVerification(),
+    onSuccess: () => {
+      setVerifyError(null)
+      setVerifyFeedback('Novo e-mail de confirmação enviado. Verifique sua caixa de entrada.')
+    },
+    onError: (err) => {
+      setVerifyFeedback(null)
+      setVerifyError(humanizeError(err, 'Não foi possível reenviar o e-mail de verificação.'))
+    },
+  })
+
+  const switchOrgMutation = useMutation({
+    mutationFn: (orgId: string) => OrgsApi.switch(orgId),
+    onSuccess: async () => {
+      await Promise.all([
+        refreshAuth(),
+        refreshPermissions(),
+        queryClient.invalidateQueries({ queryKey: queryKeys.orgs.list }),
+        queryClient.invalidateQueries({ queryKey: ['orgs', 'members'] }),
+      ])
+    },
+  })
+
+  const quickPasskeyMutation = useMutation({
+    mutationFn: async () => {
       const { options, challenge } = await TwoFactorApi.passkeyRegisterOptions()
       const credential = await navigator.credentials.create({
         publicKey: toRegistrationOptions(options),
       })
-      if (!(credential instanceof PublicKeyCredential)) return
+      if (!(credential instanceof PublicKeyCredential)) return false
       const resp = credential.response
-      if (!(resp instanceof AuthenticatorAttestationResponse)) return
+      if (!(resp instanceof AuthenticatorAttestationResponse)) return false
       const payload: PasskeyRegisterIn = {
         challenge,
         name: 'Acesso rápido',
@@ -136,16 +119,32 @@ export function Dashboard() {
         },
       }
       await TwoFactorApi.passkeyRegisterVerify(payload)
-      setShowPasskeyPrompt(false)
+      return true
+    },
+    onSuccess: async (registered) => {
+      if (!registered) return
+      setPasskeyPromptDismissed(true)
       setPasskeyPromptMsg('Passkey ativada com sucesso! Na próxima vez, entre com 1 clique.')
-    } catch (err) {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.twofa.status })
+    },
+    onError: (err) => {
       if (!(err instanceof DOMException && err.name === 'NotAllowedError')) {
         setPasskeyPromptMsg(humanizeError(err, 'Não foi possível ativar a Passkey agora.'))
       }
-    } finally {
-      setPasskeyPromptBusy(false)
-    }
-  }
+    },
+  })
+
+  // O RequireAuth garante a sessão; isto é só estreitamento de tipo.
+  if (!user) return null
+
+  const health = healthQuery.data ?? null
+  const usersList = usersQuery.data ?? []
+  const orgs = orgsQuery.data ?? []
+  const activeOrg =
+    orgs.find((o) => o.is_active_org || o.id === user.active_org_id) ?? orgs[0] ?? null
+  const showPasskeyPrompt = Boolean(
+    twoFaQuery.data && twoFaQuery.data.passkeys.length === 0 && !passkeyPromptDismissed,
+  )
 
   async function handleLogout() {
     await logout()
@@ -164,6 +163,22 @@ export function Dashboard() {
         </button>
       </header>
 
+      {user.email_verified_at === null && (
+        <Alert variant="warning" className="flex flex-wrap items-center justify-between gap-3">
+          <span>Seu e-mail ainda não foi confirmado. Verifique sua caixa de entrada.</span>
+          <button
+            type="button"
+            disabled={resendVerifyMutation.isPending}
+            onClick={() => resendVerifyMutation.mutate()}
+            className="btn-ghost text-xs"
+          >
+            {resendVerifyMutation.isPending ? 'Reenviando…' : 'Reenviar verificação'}
+          </button>
+        </Alert>
+      )}
+      {verifyFeedback && <Alert variant="success">{verifyFeedback}</Alert>}
+      {verifyError && <Alert variant="error">{verifyError}</Alert>}
+
       {showPasskeyPrompt && (
         <section className="card space-y-3 border-brand-200 bg-brand-50/40">
           <div className="space-y-1">
@@ -178,29 +193,57 @@ export function Dashboard() {
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() => void handleQuickRegisterPasskey()}
-              disabled={passkeyPromptBusy}
+              onClick={() => quickPasskeyMutation.mutate()}
+              disabled={quickPasskeyMutation.isPending}
               className="btn-primary"
             >
-              {passkeyPromptBusy ? 'Aguardando dispositivo…' : 'Ativar Passkey em 1 clique'}
+              {quickPasskeyMutation.isPending
+                ? 'Aguardando dispositivo…'
+                : 'Ativar Passkey em 1 clique'}
             </button>
-            <button type="button" onClick={() => setShowPasskeyPrompt(false)} className="btn-ghost">
+            <button
+              type="button"
+              onClick={() => setPasskeyPromptDismissed(true)}
+              className="btn-ghost"
+            >
               Agora não
             </button>
           </div>
         </section>
       )}
 
-      {passkeyPromptMsg && (
-        <p role="status" className="text-sm text-green-700">
-          {passkeyPromptMsg}
-        </p>
-      )}
+      {passkeyPromptMsg && <Alert variant="success">{passkeyPromptMsg}</Alert>}
 
-      <section className="card">
-        <Link to="/security" className="btn-ghost inline-block">
-          Configurar 2FA →
-        </Link>
+      <section className="card flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-2">
+          <Link to="/security" className="btn-ghost inline-block">
+            Configurar 2FA →
+          </Link>
+          <Link to="/organization" className="btn-ghost inline-block">
+            Organizações
+          </Link>
+        </div>
+
+        {orgs.length > 0 && activeOrg && (
+          <div className="flex items-center gap-2">
+            <label htmlFor="workspace-select" className="text-xs font-medium text-slate-500">
+              Workspace:
+            </label>
+            <select
+              id="workspace-select"
+              value={activeOrg.id}
+              disabled={switchOrgMutation.isPending}
+              onChange={(e) => switchOrgMutation.mutate(e.target.value)}
+              className="input py-1.5 text-sm"
+            >
+              {orgs.map((org) => (
+                <option key={org.id} value={org.id}>
+                  {org.name} ({org.role})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </section>
 
       <section className="card space-y-2">
@@ -210,7 +253,7 @@ export function Dashboard() {
             API: <span className="font-medium">{health.status}</span> · DB:{' '}
             <span className="font-medium">{health.db ? 'ok' : 'down'}</span>
           </p>
-        ) : healthError ? (
+        ) : healthQuery.isError ? (
           <p role="alert" className="text-sm text-red-600">
             Não foi possível verificar a saúde da API.
           </p>
@@ -230,11 +273,11 @@ export function Dashboard() {
           </p>
           <button
             type="button"
-            onClick={() => void handleEnqueue()}
-            disabled={enqueueing}
+            onClick={() => enqueueMutation.mutate(user.email)}
+            disabled={enqueueMutation.isPending}
             className="btn-primary w-full sm:w-auto"
           >
-            {enqueueing ? 'Enfileirando…' : 'Enfileirar e-mail'}
+            {enqueueMutation.isPending ? 'Enfileirando…' : 'Enfileirar e-mail'}
           </button>
           {enqueueError && (
             <p role="alert" className="text-sm text-red-600">
@@ -249,7 +292,7 @@ export function Dashboard() {
         </section>
       </Can>
 
-      {canClass('list', 'user') && usersList.length > 0 && (
+      {canListUsers && usersList.length > 0 && (
         <section className="card space-y-3">
           <header className="flex items-center justify-between gap-2">
             <h2 className="text-base font-semibold">Usuários cadastrados</h2>
@@ -275,8 +318,8 @@ export function Dashboard() {
                 {can('delete', 'user', { id: u.id }) && u.id !== user.id && (
                   <button
                     type="button"
-                    onClick={() => void handleDeleteUser(u.id, u.email)}
-                    disabled={usersBusy}
+                    onClick={() => setDeleteTarget({ id: u.id, email: u.email })}
+                    disabled={deleteUserMutation.isPending}
                     className="btn-ghost text-xs text-red-600 hover:bg-red-50"
                   >
                     Remover
@@ -292,6 +335,20 @@ export function Dashboard() {
           )}
         </section>
       )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title="Remover usuário"
+        description={`Tem certeza que deseja remover permanentemente ${deleteTarget?.email ?? ''}?`}
+        confirmLabel="Remover"
+        destructive
+        loading={deleteUserMutation.isPending}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (!deleteTarget) return
+          deleteUserMutation.mutate(deleteTarget.id)
+        }}
+      />
     </main>
   )
 }

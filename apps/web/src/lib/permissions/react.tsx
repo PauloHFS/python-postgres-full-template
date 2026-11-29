@@ -2,16 +2,9 @@
  * React Context e Hooks para ABAC no frontend.
  * Consome a policy do endpoint /api/v1/permissions/me.
  */
-import {
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-} from 'react'
-import { PermissionsApi } from '../../api/endpoints'
+import { useQueryClient } from '@tanstack/react-query'
+import { createContext, type ReactNode, useCallback, useContext, useMemo } from 'react'
+import { queryKeys, useMyPolicyQuery } from '../../api/queries'
 import { useAuth } from '../auth'
 import {
   allowedFields as engineAllowedFields,
@@ -43,28 +36,19 @@ const PermissionsContext = createContext<PermissionsContextValue | null>(null)
 
 export function PermissionsProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth()
-  const [policy, setPolicy] = useState<PolicyOut | null>(null)
-  const [loading, setLoading] = useState(false)
+  const queryClient = useQueryClient()
+  const policyQuery = useMyPolicyQuery(Boolean(user))
+
+  const policy = user && !policyQuery.isError ? (policyQuery.data ?? null) : null
+  const loading = Boolean(user) && policyQuery.isLoading
 
   const refresh = useCallback(async () => {
     if (!user) {
-      setPolicy(null)
+      queryClient.removeQueries({ queryKey: queryKeys.permissions.me })
       return
     }
-    setLoading(true)
-    try {
-      const p = await PermissionsApi.myPolicy()
-      setPolicy(p)
-    } catch {
-      setPolicy(null)
-    } finally {
-      setLoading(false)
-    }
-  }, [user])
-
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
+    await queryClient.invalidateQueries({ queryKey: queryKeys.permissions.me })
+  }, [queryClient, user])
 
   const value = useMemo<PermissionsContextValue>(() => {
     return {

@@ -32,7 +32,7 @@ import {
  */
 
 // Default de `SESSION_COOKIE_NAME` (Settings); mesma constante de twofa-flow.
-const SESSION_COOKIE = 'lm_session'
+const SESSION_COOKIE = 'app_session'
 const VITE_ORIGIN = 'http://localhost:5173'
 
 // `password_min_length` default é 8.
