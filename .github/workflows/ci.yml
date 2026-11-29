@@ -52,6 +52,38 @@ jobs:
       - name: Test (pytest)
         run: uv run pytest -q
 
+  backend-integration:
+    name: backend integration (postgres 18 via testcontainers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.5"
+          enable-cache: true
+
+      - name: Install deps
+        run: uv sync --locked
+
+      # Sem TEST_DATABASE_URL: o conftest sobe postgres:18-alpine via
+      # testcontainers (Docker do runner). Com CI=true, falta de Docker falha o
+      # job em vez de pular a suíte.
+      - name: Integration tests (pytest -m integration)
+        env:
+          SECRET_KEY: integration-test-secret-key-minimum-32-chars
+        run: uv run pytest -m integration -o addopts="" -v
+
   dependency-audit:
     name: pip-audit (deps de producao do backend)
     runs-on: ubuntu-latest
@@ -94,7 +126,7 @@ jobs:
         run: uvx semgrep@1.182.1 scan --config semgrep.yml --error apps/api/app apps/web/src apps/web/e2e
 
   frontend:
-    name: frontend (lint + typecheck + build + audit)
+    name: frontend (lint + typecheck + test + build + audit)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -129,6 +161,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
+      - run: npm run test
       - run: npm run build
 
       - name: Audit de dependencias de producao
@@ -271,8 +304,8 @@ jobs:
         run: |
           set -euo pipefail
           cp .env.example .env
-          # `-f` explicito: o compose de prod (sem porta publicada no host) e o
-          # que roda no Coolify. O override local e ignorado de proposito.
+          # `-f` explicito: o compose de prod (sem porta publicada no host).
+          # O override local e ignorado de proposito.
           if ! docker compose -f docker-compose.yml up -d; then
             docker compose -f docker-compose.yml logs migrate api || true
             exit 1

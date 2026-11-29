@@ -57,6 +57,9 @@ dev = [
     # --- Testes ---
     "pytest==9.1.1",
     "pytest-asyncio==1.4.1",
+    "httpx==0.29.0",
+    # Postgres 18 efêmero (Docker) para a suíte de integração (Apache-2.0)
+    "testcontainers==4.15.0",
     # --- Testes de propriedades (MPL-2.0) ---
     "hypothesis==6.170.12",
     # --- Lint / type / SAST ---
@@ -72,6 +75,10 @@ package = false
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+addopts = "-m 'not integration'"
+markers = [
+    "integration: testes de integração contra PostgreSQL real",
+]
 filterwarnings = [
     "ignore::DeprecationWarning",
 ]

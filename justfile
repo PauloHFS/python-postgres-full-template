@@ -1,4 +1,4 @@
-# Lean Monorepo — atalhos de DX.
+# Template Python + Postgres — atalhos de DX.
 # https://just.systems  (instale com `brew install just` ou `cargo install just`)
 #
 # .env é carregado automaticamente; variáveis ficam acessíveis como $VAR.
@@ -62,9 +62,14 @@ dev:
     cd apps/web && npm run dev
     @wait
 
-# Roda testes unitários
+# Roda testes unitários (sem Postgres)
 test:
     cd apps/api && uv run pytest -q
+
+# Roda testes de integração contra PostgreSQL 18 real (testcontainers sobe o container; exige Docker.
+# Sem Docker a suíte é pulada; exporte TEST_DATABASE_URL para usar um banco já existente)
+test-integration:
+    cd apps/api && uv run pytest -m integration -o addopts="" -v
 
 # Lint do backend (ruff check + formatação)
 lint:
@@ -97,6 +102,7 @@ ci:
     @echo "==> semgrep"  && just semgrep
     @echo "==> web tsc"   && just web-typecheck
     @echo "==> web lint"  && just web-lint
+    @echo "==> web test"  && just web-test
     @echo "==> web audit" && just web-audit
     @echo "==> e2e"       && just e2e-mock
     @echo "==> py audit"  && just api-audit
@@ -110,6 +116,10 @@ web-typecheck:
 # Lint do frontend (Biome)
 web-lint:
     cd apps/web && npm run lint
+
+# Testes unitários e de componente do frontend (Vitest)
+web-test:
+    cd apps/web && npm run test
 
 # Audit de dependencias de producao do front
 web-audit:
@@ -146,6 +156,10 @@ web-build:
 web-types:
     cd apps/api && uv run python -m app.cli dump-openapi > openapi.json
     cd apps/web && npm run gen:api
+
+# Regenera fixture de conformance ABAC (Python <-> TypeScript)
+permissions-conformance:
+    cd apps/api && uv run python -c "from pathlib import Path; from app.permissions.conformance import render; Path('tests/data/permissions_conformance.json').write_text(render())"
 
 # Verifica se schema.d.ts está em sync (roda automaticamente no pre-commit)
 check-schema:
