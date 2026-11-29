@@ -32,7 +32,6 @@ from typing import Sequence, Union
 
 from sqlalchemy import text
 
-import sqlalchemy as sa
 from alembic import op
 
 
@@ -169,13 +168,10 @@ def upgrade() -> None:
             updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
         );
     """)
-    op.create_index(
-        "ix_users_email_lower",
-        "users",
-        [sa.text("lower(email)")],
-        unique=False,
-        if_not_exists=True,
-    )
+    # GET /users pagina com ORDER BY created_at DESC LIMIT/OFFSET; o btree em
+    # created_at atende a ordenação sem sort da tabela inteira. Não criamos índice
+    # em lower(email) porque a coluna CITEXT já usa o índice único implícito.
+    op.create_index("ix_users_created_at", "users", ["created_at"], if_not_exists=True)
 
     # ---------- updated_at trigger
     op.execute("""
