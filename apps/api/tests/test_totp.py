@@ -1,8 +1,12 @@
 """Tests do TOTP (sem DB: puro)."""
 
+import asyncio
+import hashlib
 import time
+from typing import Any
 
 import pyotp
+import pytest
 
 from app.core import totp as totp_mod
 
@@ -72,3 +76,63 @@ def test_hash_recovery_code_is_deterministic_and_safe():
     assert h1 == h2
     assert len(h1) == 64
     assert h1 != "abc123"  # não é plain text
+
+
+def test_store_and_consume_pending_hashes_token_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    store: dict[str, dict[str, Any]] = {}
+
+    async def fake_put(
+        key: str,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        ttl_s: int,
+        secret_hash: str | None = None,
+    ) -> None:
+        del kind, ttl_s, secret_hash
+        store[key] = payload
+
+    async def fake_pop(key: str, kind: str) -> dict[str, Any] | None:
+        del kind
+        return store.pop(key, None)
+
+    monkeypatch.setattr(totp_mod.auth_tokens, "put", fake_put)
+    monkeypatch.setattr(totp_mod.auth_tokens, "pop", fake_pop)
+
+    raw_token = asyncio.run(totp_mod.store_pending("user-1", ip="127.0.0.1", ua="pytest"))
+    expected_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    expected_key = f"2fa:pending:{expected_hash}"
+
+    assert list(store.keys()) == [expected_key]
+    assert raw_token not in next(iter(store.keys()))
+
+    consumed = asyncio.run(totp_mod.consume_pending(raw_token))
+    assert consumed == {"user_id": "user-1", "ip": "127.0.0.1", "ua": "pytest"}
+    assert store == {}
+
+
+def test_rotate_secret_upgrades_legacy_and_previous_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_key = "old-secret-key-at-least-32-bytes-long"
+    new_key = "new-secret-key-at-least-32-bytes-long"
+    monkeypatch.setattr(totp_mod.settings, "secret_key", old_key)
+    monkeypatch.setattr(totp_mod.settings, "secret_key_previous", None)
+
+    secret = totp_mod.generate_secret()
+    legacy_token = totp_mod._legacy_fernet().encrypt(secret.encode("ascii"))  # pyright: ignore[reportPrivateUsage]
+    previous_token = totp_mod.encrypt_secret(secret)
+
+    monkeypatch.setattr(totp_mod.settings, "secret_key", new_key)
+    monkeypatch.setattr(totp_mod.settings, "secret_key_previous", old_key)
+
+    assert totp_mod.is_encrypted_with_current_key(legacy_token) is False
+    assert totp_mod.is_encrypted_with_current_key(previous_token) is False
+
+    rotated_legacy = totp_mod.rotate_secret(legacy_token)
+    rotated_prev = totp_mod.rotate_secret(previous_token)
+
+    assert totp_mod.is_encrypted_with_current_key(rotated_legacy) is True
+    assert totp_mod.is_encrypted_with_current_key(rotated_prev) is True
+    assert totp_mod.decrypt_secret(rotated_legacy) == secret
+    assert totp_mod.decrypt_secret(rotated_prev) == secret

@@ -26,6 +26,7 @@ def test_default_provider_is_smtp(monkeypatch: pytest.MonkeyPatch) -> None:
     assert isinstance(p, SmtpProvider)
     assert p.host == "localhost"
     assert p.port == 1025
+    assert p.timeout == 15.0
 
 
 def test_smtp_provider_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -59,6 +60,12 @@ def test_log_only_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EMAIL_LOG_ONLY", "true")
     p = get_provider()
     assert p.log_only is True
+
+
+def test_smtp_timeout_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SMTP_TIMEOUT_SECONDS", "30")
+    p = get_provider()
+    assert p.timeout == 30.0
 
 
 def test_email_message_construction() -> None:

@@ -9,28 +9,34 @@ Uso:
     python -m app.cli retry-dead-letter <id>
     python -m app.cli discard-dead-letter <id>
     python -m app.cli db-status
+    python -m app.cli cleanup
+    python -m app.cli rotate-encryption-keys [--dry-run]
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import secrets
 import string
 import sys
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import CursorResult, text
 
+from app.core import totp as totp_mod
+from app.core.config import settings
+from app.core.crypto import is_pii_encrypted_with_current_key
 from app.core.logging import get_logger
 from app.core.retention import run_retention_cleanup
 from app.core.security import hash_password
 from app.db import session as db_session
 from app.jobs.app import app as procrastinate_app
-from app.jobs.app import defer_job
+from app.jobs.app import decode_dlq_replay, defer_job, dlq_replay_aad, encode_dlq_replay
 from app.jobs.tasks.email import send_email
 from app.main import app as fastapi_app
 from app.services.orgs import create_personal_org, first_org_for_user
@@ -275,13 +281,30 @@ async def _list_dead_letters(limit: int) -> None:
         )
 
 
+def extract_dead_letter_kwargs(
+    kind: str,
+    original_job_id: int | None,
+    stored: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Recupera kwargs íntegros para replay (decifra `replay_enc` quando houve redação)."""
+    replay_enc = stored.get("replay_enc")
+    if isinstance(replay_enc, str) and replay_enc:
+        return decode_dlq_replay(kind, original_job_id, replay_enc)
+    if stored.get("redacted") is True:
+        raise ValueError("payload redigido sem replay_enc; não é possível reenfileirar")
+    raw_kwargs = stored.get("kwargs", stored)
+    if not isinstance(raw_kwargs, Mapping):
+        raise ValueError("payload de dead letter inválido")
+    return dict(cast(Mapping[str, Any], raw_kwargs))
+
+
 async def _retry_dead_letter(dead_letter_id: int) -> None:
     async with db_session.SessionLocal() as session:
         row = (
             (
                 await session.execute(
                     text(
-                        "SELECT id, kind, payload FROM dead_letters "
+                        "SELECT id, kind, payload, original_job_id FROM dead_letters "
                         "WHERE id = :id AND status = 'pending'"
                     ),
                     {"id": dead_letter_id},
@@ -298,7 +321,18 @@ async def _retry_dead_letter(dead_letter_id: int) -> None:
             raise SystemExit(f"task {row['kind']!r} não registrada")
 
         stored = cast(dict[str, Any], row["payload"]) if isinstance(row["payload"], dict) else {}
-        kwargs = cast(dict[str, Any], stored.get("kwargs", stored))
+        orig_job_id = row["original_job_id"]
+        try:
+            kwargs = extract_dead_letter_kwargs(
+                str(row["kind"]),
+                int(orig_job_id) if isinstance(orig_job_id, int) else None,
+                stored,
+            )
+        except ValueError as exc:
+            raise SystemExit(
+                f"dead letter {dead_letter_id} não pode ser reenfileirada: {exc}"
+            ) from None
+
         async with procrastinate_app.open_async():
             job_id = await task.defer_async(**kwargs)
 
@@ -307,7 +341,8 @@ async def _retry_dead_letter(dead_letter_id: int) -> None:
                 await session.execute(
                     text(
                         "UPDATE dead_letters SET status = 'retried', "
-                        "retries = retries + 1, resolved_at = now() "
+                        "retries = retries + 1, resolved_at = now(), "
+                        "payload = payload - 'replay_enc' "
                         "WHERE id = :id AND status = 'pending' RETURNING id"
                     ),
                     {"id": dead_letter_id},
@@ -329,7 +364,8 @@ async def _discard_dead_letter(dead_letter_id: int) -> None:
             (
                 await session.execute(
                     text(
-                        "UPDATE dead_letters SET status = 'discarded', resolved_at = now() "
+                        "UPDATE dead_letters SET status = 'discarded', resolved_at = now(), "
+                        "payload = payload - 'replay_enc' "
                         "WHERE id = :id AND status = 'pending' RETURNING id"
                     ),
                     {"id": dead_letter_id},
@@ -555,6 +591,182 @@ async def cmd_cleanup(_args: list[str]) -> int:
     return 0
 
 
+async def rotate_encryption_keys(*, dry_run: bool = False) -> dict[str, int]:
+    """Re-cifra segredos TOTP e payloads `replay_enc` da DLQ para `SECRET_KEY` atual."""
+    counts = {
+        "totp_rotated": 0,
+        "totp_skipped": 0,
+        "dlq_rotated": 0,
+        "dlq_skipped": 0,
+    }
+    async with db_session.SessionLocal() as session, session.begin():
+        totp_rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT user_id, totp_secret_enc FROM user_pii "
+                        "WHERE totp_secret_enc IS NOT NULL"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for row in totp_rows:
+            raw_token = bytes(row["totp_secret_enc"])
+            if totp_mod.is_encrypted_with_current_key(raw_token):
+                counts["totp_skipped"] += 1
+                continue
+            new_token = totp_mod.rotate_secret(raw_token)
+            if not dry_run:
+                await session.execute(
+                    text("UPDATE user_pii SET totp_secret_enc = :enc WHERE user_id = :uid"),
+                    {"enc": new_token, "uid": row["user_id"]},
+                )
+            counts["totp_rotated"] += 1
+
+        dlq_rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT id, kind, original_job_id, payload->>'replay_enc' AS replay_enc "
+                        "FROM dead_letters WHERE payload ? 'replay_enc'"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+        for row in dlq_rows:
+            raw_b64 = row["replay_enc"]
+            if not isinstance(raw_b64, str) or not raw_b64:
+                counts["dlq_skipped"] += 1
+                continue
+            token_bytes = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+            kind = str(row["kind"])
+            raw_job_id = row["original_job_id"]
+            job_id = int(raw_job_id) if raw_job_id is not None else None
+            if is_pii_encrypted_with_current_key(
+                token_bytes,
+                aad=dlq_replay_aad(kind, job_id),
+                purpose="dlq-replay",
+            ):
+                counts["dlq_skipped"] += 1
+                continue
+            decoded = decode_dlq_replay(kind, job_id, raw_b64)
+            reencoded = encode_dlq_replay(kind, job_id, decoded)
+            if not dry_run:
+                await session.execute(
+                    text(
+                        "UPDATE dead_letters "
+                        "SET payload = jsonb_set(payload, '{replay_enc}', to_jsonb(CAST(:enc AS text))) "
+                        "WHERE id = :id"
+                    ),
+                    {"enc": reencoded, "id": row["id"]},
+                )
+            counts["dlq_rotated"] += 1
+
+    log.info("cli.rotate_encryption_keys", dry_run=dry_run, **counts)
+    return counts
+
+
+async def cmd_rotate_encryption_keys(args: list[str]) -> int:
+    unknown = [a for a in args if a != "--dry-run"]
+    if unknown:
+        sys.stderr.write("uso: rotate-encryption-keys [--dry-run]\n")
+        return 2
+    dry_run = "--dry-run" in args
+    counts = await rotate_encryption_keys(dry_run=dry_run)
+    print(json.dumps({"dry_run": dry_run, **counts}))
+    return 0
+
+
+async def prune_audit_logs(
+    *,
+    days: int,
+    dry_run: bool = False,
+    batch_size: int = 5000,
+    max_batches: int = 100,
+) -> dict[str, int]:
+    """Remove registros antigos de `audit_logs` em batches por `ctid` (opt-in)."""
+    if days < 30:
+        raise ValueError("retenção mínima de audit_logs é 30 dias")
+    if batch_size < 1 or max_batches < 1:
+        raise ValueError("batch_size e max_batches devem ser >= 1")
+
+    if dry_run:
+        async with db_session.SessionLocal() as session:
+            matched = (
+                await session.execute(
+                    text(
+                        "SELECT COUNT(*) FROM audit_logs "
+                        "WHERE created_at < now() - make_interval(days => :days)"
+                    ),
+                    {"days": days},
+                )
+            ).scalar_one()
+        return {"matched": int(matched), "deleted": 0}
+
+    deleted_total = 0
+    for _ in range(max_batches):
+        async with db_session.SessionLocal() as session, session.begin():
+            res = cast(
+                CursorResult[Any],
+                await session.execute(
+                    text(
+                        """
+                        DELETE FROM audit_logs
+                         WHERE ctid IN (
+                             SELECT ctid
+                               FROM audit_logs
+                              WHERE created_at < now() - make_interval(days => :days)
+                              LIMIT :batch_size
+                         )
+                        """
+                    ),
+                    {"days": days, "batch_size": batch_size},
+                ),
+            )
+            deleted = int(res.rowcount or 0)
+            deleted_total += deleted
+            if deleted < batch_size:
+                break
+    log.info("cli.prune_audit_logs", days=days, deleted=deleted_total)
+    return {"matched": deleted_total, "deleted": deleted_total}
+
+
+async def cmd_prune_audit_logs(args: list[str]) -> int:
+    dry_run = False
+    days: int | None = settings.audit_logs_retention_days
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--dry-run":
+            dry_run = True
+            i += 1
+        elif arg == "--days" and i + 1 < len(args):
+            try:
+                days = int(args[i + 1])
+            except ValueError:
+                sys.stderr.write("uso: prune-audit-logs [--days N] [--dry-run]\n")
+                return 2
+            i += 2
+        else:
+            sys.stderr.write("uso: prune-audit-logs [--days N] [--dry-run]\n")
+            return 2
+
+    if days is None:
+        sys.stderr.write("defina AUDIT_LOGS_RETENTION_DAYS ou passe --days N (mínimo 30)\n")
+        return 2
+    try:
+        result = await prune_audit_logs(days=days, dry_run=dry_run)
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 2
+    print(json.dumps({"days": days, "dry_run": dry_run, **result}))
+    return 0
+
+
 async def cmd_list_audit_logs(args: list[str]) -> int:
     limit = 50
     if args:
@@ -603,6 +815,8 @@ _REGISTRY: dict[str, AsyncCmd] = {
     "apply-erasures": cmd_apply_erasures,
     "db-status": cmd_db_status,
     "cleanup": cmd_cleanup,
+    "rotate-encryption-keys": cmd_rotate_encryption_keys,
+    "prune-audit-logs": cmd_prune_audit_logs,
 }
 
 
@@ -625,6 +839,8 @@ def usage() -> None:
         "  python -m app.cli apply-erasures <tombstones-json>\n"
         "  python -m app.cli db-status\n"
         "  python -m app.cli cleanup\n"
+        "  python -m app.cli rotate-encryption-keys [--dry-run]\n"
+        "  python -m app.cli prune-audit-logs [--days N] [--dry-run]\n"
     )
 
 

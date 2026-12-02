@@ -15,6 +15,7 @@ Notas:
 
 from __future__ import annotations
 
+import base64
 import functools
 import hashlib
 import importlib
@@ -35,6 +36,7 @@ from procrastinate.retry import RetryStrategy
 from procrastinate.tasks import Task
 
 from app.core.config import settings
+from app.core.crypto import decrypt_pii, encrypt_pii
 from app.core.jobs import check_job_rate_limit, record_dead_letter
 from app.core.logging import get_logger
 from app.core.observability import (
@@ -51,7 +53,7 @@ app = procrastinate.App(
     ),
     import_paths=[],
     worker_defaults={
-        "concurrency": 4,
+        "concurrency": settings.worker_concurrency,
         "name": f"procrastinate-worker-{socket.gethostname()}-{os.getpid()}",
     },
 )
@@ -119,6 +121,31 @@ def _json_safe(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str))
 
 
+def dlq_replay_aad(kind: str, job_id: int | None) -> str:
+    """AAD vinculando o envelope cifrado da DLQ ao tipo de task e id original do job."""
+    return f"dlq:{kind}:{job_id or 0}"
+
+
+def encode_dlq_replay(kind: str, job_id: int | None, kwargs: Mapping[str, Any]) -> str:
+    """Cifra os kwargs originais para replay seguro sem expor PII no JSONB da DLQ."""
+    raw_json = json.dumps(_json_safe(dict(kwargs)), ensure_ascii=False)
+    token = encrypt_pii(raw_json, aad=dlq_replay_aad(kind, job_id), purpose="dlq-replay")
+    return base64.b64encode(token).decode("ascii")
+
+
+def decode_dlq_replay(kind: str, job_id: int | None, token_b64: str) -> dict[str, Any]:
+    """Decifra os kwargs originais gravados em `payload['replay_enc']`."""
+    try:
+        token = base64.b64decode(token_b64.encode("ascii"), validate=True)
+    except Exception as exc:  # noqa: BLE001 — normaliza erro de base64 em ValueError
+        raise ValueError("invalid dlq replay encoding") from exc
+    plain = decrypt_pii(token, aad=dlq_replay_aad(kind, job_id), purpose="dlq-replay")
+    loaded = json.loads(plain)
+    if not isinstance(loaded, dict):
+        raise ValueError("invalid dlq replay payload")
+    return cast(dict[str, Any], loaded)
+
+
 def _is_last_attempt(strategy: RetryStrategy | None, exc: Exception, job: Job | None) -> bool:
     """True quando o Procrastinate não tenta de novo (falha definitiva)."""
     if strategy is None or job is None:
@@ -134,16 +161,21 @@ async def _record_failure(
 ) -> None:
     """Grava a falha na DLQ; nunca mascara a exceção original."""
     job_id = job.id if job is not None else None
-    safe_kwargs = sanitize_dead_letter_kwargs(kwargs)
+    raw_safe = cast(dict[str, Any], _json_safe(kwargs))
+    sanitized = cast(dict[str, Any], _json_safe(sanitize_dead_letter_kwargs(kwargs)))
+    payload: dict[str, Any] = {
+        "task": name,
+        "kwargs": sanitized,
+        "attempts": job.attempts if job is not None else 0,
+    }
+    if raw_safe != sanitized:
+        payload["redacted"] = True
+        payload["replay_enc"] = encode_dlq_replay(name, job_id, raw_safe)
     try:
         await record_dead_letter(
             kind=name,
             key=str(job_id or ""),
-            payload={
-                "task": name,
-                "kwargs": _json_safe(safe_kwargs),
-                "attempts": job.attempts if job is not None else 0,
-            },
+            payload=payload,
             error=f"{type(exc).__name__}: {exc}",
             original_job_id=job_id,
         )

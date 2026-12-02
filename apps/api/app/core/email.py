@@ -64,6 +64,7 @@ class SmtpProvider:
         use_ssl: bool = False,
         starttls: bool = False,
         log_only: bool = False,
+        timeout: float = 15.0,
     ) -> None:
         self.host = host
         self.port = port
@@ -73,6 +74,7 @@ class SmtpProvider:
         self.use_ssl = use_ssl
         self.starttls = starttls
         self.log_only = log_only
+        self.timeout = timeout
         self._log = get_logger("email")
 
     async def send(self, msg: EmailMessage) -> None:
@@ -103,6 +105,7 @@ class SmtpProvider:
             hostname=self.host,
             port=self.port,
             use_tls=self.use_ssl,
+            timeout=self.timeout,
         ) as client:
             if self.starttls and not self.use_ssl:
                 await client.starttls()
@@ -128,6 +131,7 @@ class SmtpProvider:
             use_ssl=cfg.smtp_ssl,
             starttls=cfg.smtp_starttls,
             log_only=cfg.email_log_only,
+            timeout=cfg.smtp_timeout_seconds,
         )
 
 

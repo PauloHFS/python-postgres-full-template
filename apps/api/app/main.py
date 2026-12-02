@@ -9,7 +9,6 @@ A ordem é importante: rotas registradas têm prioridade sobre o fallback catch-
 
 from __future__ import annotations
 
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.v1 import api_router
+from app.billing.providers import BillingNotConfiguredError, BillingProviderError
 from app.core.config import settings
 from app.core.jobs import JobRateLimitExceeded
 from app.core.logging import get_logger
@@ -33,6 +33,8 @@ from app.core.observability import (
     setup_sentry,
     shutdown_tracing,
 )
+from app.core.realtime import realtime_broker
+from app.core.storage import StorageNotConfiguredError, StorageRequestError
 from app.db.session import engine
 from app.jobs.app import app as procrastinate_app
 from app.permissions import PermissionDenied
@@ -43,7 +45,7 @@ log = get_logger("api.main")
 # Anchor relativo a este arquivo: apps/api/app/main.py -> apps/api/app -> apps/api
 # -> apps -> <repo root> -> + apps/web/dist
 _DEFAULT_SPA_DIST = Path(__file__).resolve().parent.parent.parent.parent / "apps" / "web" / "dist"
-SPA_DIST = Path(os.environ.get("SPA_DIST_PATH", str(_DEFAULT_SPA_DIST))).resolve()
+SPA_DIST = Path(settings.spa_dist_path or str(_DEFAULT_SPA_DIST)).resolve()
 
 
 @asynccontextmanager
@@ -58,10 +60,12 @@ async def lifespan(app: FastAPI):
 
     # Abre o pool do Procrastinate (usado por defer_async nos endpoints/CLI).
     # O import de `app.jobs.app` também registra as tasks do app.
+    await realtime_broker.start()
     try:
         async with procrastinate_app.open_async():
             yield
     finally:
+        await realtime_broker.stop()
         shutdown_tracing()
         await engine.dispose()
         log.info("API encerrada")
@@ -161,6 +165,28 @@ async def job_rate_limit_exceeded(request: Request, exc: JobRateLimitExceeded): 
         content={"detail": "job rate limit exceeded"},
         headers={"Retry-After": str(exc.window_s)},
     )
+
+
+@app.exception_handler(StorageNotConfiguredError)
+async def storage_not_configured_handler(request: Request, exc: StorageNotConfiguredError):  # noqa: ARG001
+    return JSONResponse(status_code=503, content={"detail": "storage not configured"})
+
+
+@app.exception_handler(StorageRequestError)
+async def storage_request_error_handler(request: Request, exc: StorageRequestError):
+    log.warning("storage.request_failed", detail=str(exc))
+    return JSONResponse(status_code=502, content={"detail": "storage request failed"})
+
+
+@app.exception_handler(BillingNotConfiguredError)
+async def billing_not_configured_handler(request: Request, exc: BillingNotConfiguredError):  # noqa: ARG001
+    return JSONResponse(status_code=503, content={"detail": "billing not configured"})
+
+
+@app.exception_handler(BillingProviderError)
+async def billing_provider_error_handler(request: Request, exc: BillingProviderError):
+    log.warning("billing.provider_failed", detail=str(exc))
+    return JSONResponse(status_code=502, content={"detail": "billing provider error"})
 
 
 @app.exception_handler(Exception)

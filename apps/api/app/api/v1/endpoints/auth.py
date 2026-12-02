@@ -1,24 +1,26 @@
-"""Auth: registro, login, logout, /me."""
+"""Auth endpoints — rotas finas que validam entrada e delegam aos serviços."""
 
 from __future__ import annotations
 
 import hashlib
 import secrets
 from datetime import datetime
-from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from opentelemetry import trace
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import CursorResult, text
 from sqlalchemy.exc import IntegrityError
 
-from app.api.deps import DB, CurrentSession, CurrentUser
+from app.api.deps import (
+    DB,
+    CurrentSession,
+    CurrentUser,
+    fetch_user_password_hash,
+)
 from app.api.schemas import OkOut, Password, UserOut
 from app.core import auth_tokens
 from app.core import totp as totp_mod
-from app.core.audit import record_audit
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.observability import inject_trace_context
@@ -26,89 +28,35 @@ from app.core.ratelimit import enforce_account_limit, rate_limit
 from app.core.security import (
     DUMMY_PASSWORD_HASH,
     clear_session_cookie,
-    generate_session_token,
     hash_password_async,
     hash_session_token,
-    session_expiry,
     set_session_cookie,
     verify_password_async,
 )
 from app.jobs.app import defer_job
 from app.jobs.tasks.email import send_email
+from app.services import auth as auth_service
+from app.services.auth import (
+    email_fingerprint as _email_fingerprint,
+)
+from app.services.auth import (
+    email_otp_cache_key as _email_otp_cache_key,
+)
+from app.services.auth import (
+    hash_reset_token as _hash_reset_token,
+)
+from app.services.auth import (
+    validate_nist_password,
+)
 from app.services.orgs import create_personal_org, first_org_for_user
 
 router = APIRouter()
 log = get_logger("auth")
 
-
-def _email_fingerprint(email: str) -> str:
-    """sha256 curto do e-mail normalizado — nunca logamos o endereço cru."""
-    normalized = email.strip().lower()
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
-
-
-_COMMON_WEAK_PASSWORDS = frozenset(
-    {
-        "12345678",
-        "123456789",
-        "1234567890",
-        "87654321",
-        "password",
-        "password1",
-        "password123",
-        "qwerty123",
-        "qwertyuiop",
-        "11111111",
-        "00000000",
-        "iloveyou",
-        "admin123",
-        "welcome1",
-        "letmein1",
-        "monkey123",
-        "dragon123",
-        "sunshine1",
-        "princess1",
-        "football1",
-        "baseball1",
-        "abc12345",
-        "abc123456",
-        "senha123",
-        "senha1234",
-        "mudar123",
-        "mudar@123",
-        "brasil123",
-    }
-)
-
-
-def validate_nist_password(password: str, email: str | None = None) -> None:
-    """Valida regras NIST SP 800-63B / OWASP ASVS em criação/troca de senha.
-
-    Bloqueia:
-    - senhas na blocklist de vazamentos comuns;
-    - senhas formadas apenas por 1 único caractere repetido (ex.: 'aaaaaaaa');
-    - sequências numéricas triviais;
-    - senha igual ao endereço de e-mail ou à parte local do e-mail.
-    """
-    low = password.strip().lower()
-    if low in _COMMON_WEAK_PASSWORDS:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Esta senha é muito comum e insegura. Escolha uma senha mais forte.",
-        )
-    if len(set(low)) <= 1:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="A senha não pode conter apenas caracteres repetidos.",
-        )
-    if email:
-        email_norm = email.strip().lower()
-        local_part = email_norm.split("@", 1)[0]
-        if low == email_norm or (len(local_part) >= 4 and low == local_part):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="A senha não pode ser igual ao seu e-mail.",
-            )
+_EMAIL_VERIFY_TTL_S = 60 * 60 * 24  # 24 horas
+_PASSWORD_RESET_TTL_S = 1800  # 30 minutos
+_EMAIL_OTP_TTL_S = 600  # 10 minutos
+_EMAIL_OTP_MAX_ATTEMPTS = 5
 
 
 class RegisterIn(BaseModel):
@@ -123,7 +71,7 @@ class LoginIn(BaseModel):
 
 
 class PasswordChangeIn(BaseModel):
-    current_password: Password
+    current_password: Password | None = None
     new_password: Password
 
 
@@ -177,9 +125,6 @@ class LoginOut(BaseModel):
     user: UserOut | None = None
 
 
-_EMAIL_VERIFY_TTL_S = 60 * 60 * 24  # 24 horas
-
-
 async def _issue_email_verification(*, email: str, user_id: str) -> None:
     """Gera token de confirmação de e-mail e enfileira o envio."""
     raw_token = secrets.token_urlsafe(32)
@@ -225,52 +170,19 @@ async def register(payload: RegisterIn, session: DB) -> UserOut:
     validate_nist_password(payload.password, payload.email)
     ph = await hash_password_async(payload.password)
     try:
-        row = (
-            (
-                await session.execute(
-                    text(
-                        """
-                    INSERT INTO users DEFAULT VALUES
-                    RETURNING id, is_active, is_superuser, email_verified_at
-                    """
-                    )
-                )
-            )
-            .mappings()
-            .first()
+        row, pii_row = await auth_service.insert_user_with_pii(
+            session,
+            email=payload.email,
+            password_hash=ph,
+            full_name=payload.full_name,
         )
-        if not row:
-            raise HTTPException(400, "could not create user")
-        pii_row = (
-            (
-                await session.execute(
-                    text(
-                        """
-                    INSERT INTO user_pii (user_id, email, password_hash, full_name)
-                    VALUES (:uid, :email, :ph, :name)
-                    RETURNING email, full_name
-                    """
-                    ),
-                    {
-                        "uid": row["id"],
-                        "email": payload.email,
-                        "ph": ph,
-                        "name": payload.full_name,
-                    },
-                )
-            )
-            .mappings()
-            .first()
-        )
-        if not pii_row:
-            raise HTTPException(400, "could not create user")
         org_id = await create_personal_org(
             session,
             user_id=row["id"],
             email=str(pii_row["email"]),
             full_name=pii_row["full_name"],
         )
-        await record_audit(
+        await auth_service.record_audit(
             session,
             entity_type="user",
             entity_id=row["id"],
@@ -281,7 +193,14 @@ async def register(payload: RegisterIn, session: DB) -> UserOut:
         await session.commit()
     except IntegrityError:
         raise HTTPException(status_code=409, detail="email already registered") from None
-    await _issue_email_verification(email=str(pii_row["email"]), user_id=str(row["id"]))
+    try:
+        await _issue_email_verification(email=str(pii_row["email"]), user_id=str(row["id"]))
+    except Exception:  # noqa: BLE001 — conta já foi criada; falha no enqueue não deve gerar 500/409 no retry
+        log.exception(
+            "auth.register.verification_email_failed",
+            user_id=str(row["id"]),
+            email_fp=_email_fingerprint(payload.email),
+        )
     log.info(
         "auth.register",
         outcome="success",
@@ -307,28 +226,17 @@ async def register(payload: RegisterIn, session: DB) -> UserOut:
 )
 async def login(payload: LoginIn, request: Request, response: Response, session: DB) -> LoginOut:
     await enforce_account_limit("login", payload.email, limit=10, window_s=300)
-    row = (
-        (
-            await session.execute(
-                text(
-                    "SELECT u.id, p.email, p.password_hash, p.full_name, u.is_superuser, "
-                    "u.is_active, u.totp_enabled, u.email_verified_at "
-                    "FROM users u "
-                    "JOIN user_pii p ON p.user_id = u.id "
-                    "WHERE p.email = :e AND u.status = 'active'"
-                ),
-                {"e": payload.email},
-            )
-        )
-        .mappings()
-        .first()
-    )
+    row = await auth_service.find_active_user_by_email(session, payload.email)
 
     email_fp = _email_fingerprint(payload.email)
     if not row:
         # Mesmo custo do caminho com usuário: não revela existência da conta.
         await verify_password_async(payload.password, DUMMY_PASSWORD_HASH)
         log.warning("auth.login", outcome="failure", reason="unknown_email", email_fp=email_fp)
+        raise HTTPException(status_code=401, detail="invalid credentials")
+    if not row["password_hash"]:
+        await verify_password_async(payload.password, DUMMY_PASSWORD_HASH)
+        log.warning("auth.login", outcome="failure", reason="no_password", email_fp=email_fp)
         raise HTTPException(status_code=401, detail="invalid credentials")
     if not await verify_password_async(payload.password, row["password_hash"]):
         log.warning("auth.login", outcome="failure", reason="invalid_password", email_fp=email_fp)
@@ -352,17 +260,11 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
         )
         raise HTTPException(status_code=403, detail="email not verified")
 
-    # Detecta métodos 2FA habilitados
-    methods: list[str] = []
-    if row["totp_enabled"]:
-        methods.append("totp")
-    pk = await session.execute(
-        text("SELECT 1 FROM user_passkeys WHERE user_id = :uid LIMIT 1"),
-        {"uid": row["id"]},
+    methods = await auth_service.detect_twofa_methods(
+        session,
+        user_id=row["id"],
+        totp_enabled=bool(row["totp_enabled"]),
     )
-    if pk.scalar_one_or_none():
-        methods.append("passkey")
-
     log.info(
         "auth.login",
         outcome="success",
@@ -372,7 +274,6 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
     )
 
     if methods:
-        # Não emite cookie ainda — guarda pending e pede verificação
         token = await totp_mod.store_pending(
             str(row["id"]),
             ip=request.client.host if request.client else None,
@@ -385,24 +286,13 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
             user=None,
         )
 
-    # Sem 2FA → emite cookie direto
     active_org_id = await first_org_for_user(session, row["id"])
-    token = generate_session_token()
-    await session.execute(
-        text(
-            """
-            INSERT INTO sessions (user_id, active_org_id, token_hash, user_agent, ip, expires_at)
-            VALUES (:uid, :oid, :th, :ua, :ip, :exp)
-            """
-        ),
-        {
-            "uid": row["id"],
-            "oid": active_org_id,
-            "th": hash_session_token(token),
-            "ua": request.headers.get("user-agent"),
-            "ip": request.client.host if request.client else None,
-            "exp": session_expiry(),
-        },
+    token = await auth_service.create_session(
+        session,
+        user_id=row["id"],
+        active_org_id=active_org_id,
+        user_agent=request.headers.get("user-agent"),
+        ip=request.client.host if request.client else None,
     )
     await session.commit()
 
@@ -425,11 +315,7 @@ async def login(payload: LoginIn, request: Request, response: Response, session:
 async def logout(request: Request, response: Response, session: DB) -> None:
     token = request.cookies.get(settings.effective_session_cookie_name)
     if token:
-        await session.execute(
-            text("DELETE FROM sessions WHERE token_hash = :th"),
-            {"th": hash_session_token(token)},
-        )
-        await session.commit()
+        await auth_service.delete_session_by_token_hash(session, hash_session_token(token))
     log.info("auth.logout", outcome="success" if token else "no_session")
     clear_session_cookie(response)
 
@@ -454,26 +340,8 @@ async def verify_email(payload: EmailVerifyIn, session: DB) -> OkOut:
     if not isinstance(user_id, str) or not user_id:
         raise HTTPException(status_code=400, detail="invalid or expired verification token")
 
-    res = cast(
-        CursorResult[object],
-        await session.execute(
-            text(
-                "UPDATE users SET email_verified_at = COALESCE(email_verified_at, now()) "
-                "WHERE id = :uid AND status = 'active'"
-            ),
-            {"uid": user_id},
-        ),
-    )
-    if not res.rowcount:
+    if not await auth_service.mark_email_verified(session, UUID(user_id)):
         raise HTTPException(status_code=400, detail="invalid or expired verification token")
-    await record_audit(
-        session,
-        entity_type="user",
-        entity_id=UUID(user_id),
-        action="user.email_verified",
-        actor_id=UUID(user_id),
-    )
-    await session.commit()
     log.info("auth.email.verified", user_id=user_id)
     return OkOut(ok=True)
 
@@ -496,24 +364,7 @@ async def resend_verification(ctx: CurrentSession) -> OkOut:
 @router.get("/sessions", response_model=list[SessionItemOut])
 async def list_sessions(ctx: CurrentSession, session: DB) -> list[SessionItemOut]:
     """Lista sessões ativas do usuário autenticado."""
-    rows = (
-        (
-            await session.execute(
-                text(
-                    """
-                    SELECT id, user_agent, host(ip) AS ip, created_at, last_seen, expires_at
-                      FROM sessions
-                     WHERE user_id = :uid
-                       AND expires_at > now()
-                     ORDER BY last_seen DESC
-                    """
-                ),
-                {"uid": ctx.user.id},
-            )
-        )
-        .mappings()
-        .all()
-    )
+    rows = await auth_service.list_active_sessions(session, ctx.user.id)
     return [
         SessionItemOut(
             id=r["id"],
@@ -531,15 +382,9 @@ async def list_sessions(ctx: CurrentSession, session: DB) -> list[SessionItemOut
 @router.delete("/sessions/{session_id}", status_code=204, response_model=None)
 async def revoke_session(session_id: UUID, ctx: CurrentSession, session: DB) -> None:
     """Revoga uma sessão específica do usuário autenticado."""
-    res = cast(
-        CursorResult[object],
-        await session.execute(
-            text("DELETE FROM sessions WHERE id = :sid AND user_id = :uid"),
-            {"sid": session_id, "uid": ctx.user.id},
-        ),
-    )
-    await session.commit()
-    if not res.rowcount:
+    if not await auth_service.revoke_session_by_id(
+        session, session_id=session_id, user_id=ctx.user.id
+    ):
         raise HTTPException(status_code=404, detail="session not found")
     log.info("auth.session.revoked", user_id=str(ctx.user.id), session_id=str(session_id))
 
@@ -547,24 +392,11 @@ async def revoke_session(session_id: UUID, ctx: CurrentSession, session: DB) -> 
 @router.post("/sessions/revoke-others", response_model=RevokeSessionsOut)
 async def revoke_other_sessions(ctx: CurrentSession, session: DB) -> RevokeSessionsOut:
     """Encerra todas as outras sessões do usuário preservando a atual."""
-    res = cast(
-        CursorResult[object],
-        await session.execute(
-            text("DELETE FROM sessions WHERE user_id = :uid AND id != :sid"),
-            {"uid": ctx.user.id, "sid": ctx.session_id},
-        ),
+    revoked = await auth_service.revoke_other_sessions(
+        session, user_id=ctx.user.id, current_session_id=ctx.session_id
     )
-    await session.commit()
-    revoked = int(res.rowcount or 0)
     log.info("auth.sessions.revoked_others", user_id=str(ctx.user.id), revoked=revoked)
     return RevokeSessionsOut(revoked=revoked)
-
-
-_PASSWORD_RESET_TTL_S = 1800  # 30 minutos
-
-
-def _hash_reset_token(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 @router.post(
@@ -574,14 +406,13 @@ def _hash_reset_token(token: str) -> str:
 )
 async def reauth(payload: ReauthIn, ctx: CurrentSession, session: DB) -> OkOut:
     """Reautentica a sessão atual para operações sensíveis (step-up auth)."""
-    if not await verify_password_async(payload.current_password, ctx.user.password_hash):
+    password_hash = ctx.user.password_hash or await fetch_user_password_hash(session, ctx.user.id)
+    if not password_hash or not await verify_password_async(
+        payload.current_password, password_hash
+    ):
         log.warning("auth.reauth", outcome="failure", user_id=str(ctx.user.id))
         raise HTTPException(status_code=401, detail="invalid current password")
-    await session.execute(
-        text("UPDATE sessions SET reauth_at = now() WHERE id = :id"),
-        {"id": ctx.session_id},
-    )
-    await session.commit()
+    await auth_service.mark_reauth(session, ctx.session_id)
     log.info("auth.reauth", outcome="success", user_id=str(ctx.user.id))
     return OkOut(ok=True)
 
@@ -594,35 +425,23 @@ async def reauth(payload: ReauthIn, ctx: CurrentSession, session: DB) -> OkOut:
 async def change_password(
     payload: PasswordChangeIn, request: Request, user: CurrentUser, session: DB
 ) -> OkOut:
-    if not await verify_password_async(payload.current_password, user.password_hash):
+    password_hash = user.password_hash or await fetch_user_password_hash(session, user.id)
+    if password_hash is not None and (
+        not payload.current_password
+        or not await verify_password_async(payload.current_password, password_hash)
+    ):
         log.warning("auth.password.change", outcome="failure", user_id=str(user.id))
         raise HTTPException(status_code=401, detail="invalid current password")
     validate_nist_password(payload.new_password, user.email)
     new_hash = await hash_password_async(payload.new_password)
-    await session.execute(
-        text("UPDATE user_pii SET password_hash = :ph WHERE user_id = :id"),
-        {"ph": new_hash, "id": user.id},
-    )
-    # Revoga outras sessões ativas, preservando a atual.
     current_token = request.cookies.get(settings.effective_session_cookie_name)
-    if current_token:
-        await session.execute(
-            text("DELETE FROM sessions WHERE user_id = :uid AND token_hash != :th"),
-            {"uid": user.id, "th": hash_session_token(current_token)},
-        )
-    else:
-        await session.execute(
-            text("DELETE FROM sessions WHERE user_id = :uid"),
-            {"uid": user.id},
-        )
-    await record_audit(
+    await auth_service.update_password_and_revoke_sessions(
         session,
-        entity_type="user",
-        entity_id=user.id,
-        action="user.password_changed",
-        actor_id=user.id,
+        user_id=user.id,
+        new_password_hash=new_hash,
+        audit_action="user.password_changed",
+        preserve_token_hash=hash_session_token(current_token) if current_token else None,
     )
-    await session.commit()
     log.info("auth.password.change", outcome="success", user_id=str(user.id))
     return OkOut(ok=True)
 
@@ -634,21 +453,7 @@ async def change_password(
 )
 async def forgot_password(payload: ForgotPasswordIn, session: DB) -> OkOut:
     await enforce_account_limit("password.forgot", payload.email, limit=3, window_s=3600)
-    row = (
-        (
-            await session.execute(
-                text(
-                    "SELECT u.id, p.email, u.is_active "
-                    "FROM users u "
-                    "JOIN user_pii p ON p.user_id = u.id "
-                    "WHERE p.email = :e AND u.status = 'active'"
-                ),
-                {"e": payload.email},
-            )
-        )
-        .mappings()
-        .first()
-    )
+    row = await auth_service.find_active_user_by_email(session, payload.email)
     email_fp = _email_fingerprint(payload.email)
     if not row or not row["is_active"]:
         log.info("auth.password.forgot", outcome="noop", email_fp=email_fp)
@@ -701,7 +506,7 @@ async def forgot_password(payload: ForgotPasswordIn, session: DB) -> OkOut:
 async def reset_password(payload: ResetPasswordIn, session: DB) -> OkOut:
     token_hash = _hash_reset_token(payload.token.strip())
     key = f"pwd_reset:{token_hash}"
-    cached = await auth_tokens.pop(key, "pwd_reset")
+    cached = await auth_tokens.peek(key, "pwd_reset")
     if not isinstance(cached, dict):
         log.warning("auth.password.reset", outcome="failure", reason="invalid_or_expired_token")
         raise HTTPException(status_code=400, detail="invalid or expired token")
@@ -710,53 +515,25 @@ async def reset_password(payload: ResetPasswordIn, session: DB) -> OkOut:
         log.warning("auth.password.reset", outcome="failure", reason="invalid_or_expired_token")
         raise HTTPException(status_code=400, detail="invalid or expired token")
 
-    user_id = raw_uid
-    pii_row = (
-        (
-            await session.execute(
-                text(
-                    "SELECT p.email FROM users u "
-                    "JOIN user_pii p ON p.user_id = u.id "
-                    "WHERE u.id = :id AND u.status = 'active'"
-                ),
-                {"id": user_id},
-            )
-        )
-        .mappings()
-        .first()
-    )
-    if not pii_row:
+    user_email = await auth_service.find_active_user_email_by_id(session, raw_uid)
+    if user_email is None:
         raise HTTPException(status_code=400, detail="invalid or expired token")
-    validate_nist_password(payload.new_password, str(pii_row["email"]))
+    # Valida a senha antes de consumir o token para não queimar o link em erro 422.
+    validate_nist_password(payload.new_password, user_email)
+    consumed = await auth_tokens.pop(key, "pwd_reset")
+    if not isinstance(consumed, dict):
+        log.warning("auth.password.reset", outcome="failure", reason="already_consumed")
+        raise HTTPException(status_code=400, detail="invalid or expired token")
+
     new_hash = await hash_password_async(payload.new_password)
-    await session.execute(
-        text("UPDATE user_pii SET password_hash = :ph WHERE user_id = :id"),
-        {"ph": new_hash, "id": user_id},
-    )
-    await session.execute(
-        text("DELETE FROM sessions WHERE user_id = :uid"),
-        {"uid": user_id},
-    )
-    await record_audit(
+    await auth_service.update_password_and_revoke_sessions(
         session,
-        entity_type="user",
-        entity_id=UUID(user_id),
-        action="user.password_reset",
-        actor_id=UUID(user_id),
+        user_id=UUID(raw_uid),
+        new_password_hash=new_hash,
+        audit_action="user.password_reset",
     )
-    await session.commit()
-    log.info("auth.password.reset", outcome="success", user_id=user_id)
+    log.info("auth.password.reset", outcome="success", user_id=raw_uid)
     return OkOut(ok=True)
-
-
-_EMAIL_OTP_TTL_S = 600  # 10 minutos
-_EMAIL_OTP_MAX_ATTEMPTS = 5
-
-
-def _email_otp_cache_key(email: str) -> str:
-    norm = email.strip().lower()
-    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
-    return f"email_otp:{digest}"
 
 
 @router.post(
@@ -767,21 +544,7 @@ def _email_otp_cache_key(email: str) -> str:
 async def request_email_otp(payload: EmailOtpRequestIn, session: DB) -> OkOut:
     """Envia um código de 6 dígitos de uso único (OTP) por e-mail para login sem senha."""
     await enforce_account_limit("otp.email.request", payload.email, limit=5, window_s=900)
-    row = (
-        (
-            await session.execute(
-                text(
-                    "SELECT u.id, p.email, u.is_active "
-                    "FROM users u "
-                    "JOIN user_pii p ON p.user_id = u.id "
-                    "WHERE p.email = :e AND u.status = 'active'"
-                ),
-                {"e": payload.email},
-            )
-        )
-        .mappings()
-        .first()
-    )
+    row = await auth_service.find_active_user_by_email(session, payload.email)
     email_fp = _email_fingerprint(payload.email)
     if not row or not row["is_active"]:
         log.info("auth.otp.email.request", outcome="noop", email_fp=email_fp)
@@ -870,36 +633,20 @@ async def verify_email_otp(
         raise HTTPException(status_code=401, detail="invalid or expired code")
 
     user_id = str(matched.get("user_id", ""))
-    row = (
-        (
-            await session.execute(
-                text(
-                    "SELECT u.id, p.email, p.full_name, u.is_superuser, u.is_active, "
-                    "u.totp_enabled, u.email_verified_at "
-                    "FROM users u "
-                    "JOIN user_pii p ON p.user_id = u.id "
-                    "WHERE u.id = :uid AND u.status = 'active'"
-                ),
-                {"uid": user_id},
-            )
-        )
-        .mappings()
-        .first()
-    )
+    row = await auth_service.find_active_user_by_id(session, user_id)
     if not row or not row["is_active"]:
         raise HTTPException(status_code=403, detail="user inactive")
 
-    methods: list[str] = []
-    if not settings.email_otp_bypasses_2fa:
-        if row["totp_enabled"]:
-            methods.append("totp")
-        pk = await session.execute(
-            text("SELECT 1 FROM user_passkeys WHERE user_id = :uid LIMIT 1"),
-            {"uid": row["id"]},
-        )
-        if pk.scalar_one_or_none():
-            methods.append("passkey")
+    email_verified_at = row["email_verified_at"]
+    if email_verified_at is None:
+        email_verified_at = await auth_service.mark_email_verified_returning(session, row["id"])
 
+    methods = await auth_service.detect_twofa_methods(
+        session,
+        user_id=row["id"],
+        totp_enabled=bool(row["totp_enabled"]),
+        bypass_2fa=settings.email_otp_bypasses_2fa,
+    )
     log.info(
         "auth.otp.email.verify",
         outcome="success",
@@ -909,6 +656,8 @@ async def verify_email_otp(
     )
 
     if methods:
+        if row["email_verified_at"] is None:
+            await session.commit()
         pending = await totp_mod.store_pending(
             str(row["id"]),
             ip=request.client.host if request.client else None,
@@ -922,22 +671,12 @@ async def verify_email_otp(
         )
 
     active_org_id = await first_org_for_user(session, row["id"])
-    token = generate_session_token()
-    await session.execute(
-        text(
-            """
-            INSERT INTO sessions (user_id, active_org_id, token_hash, user_agent, ip, expires_at)
-            VALUES (:uid, :oid, :th, :ua, :ip, :exp)
-            """
-        ),
-        {
-            "uid": row["id"],
-            "oid": active_org_id,
-            "th": hash_session_token(token),
-            "ua": request.headers.get("user-agent"),
-            "ip": request.client.host if request.client else None,
-            "exp": session_expiry(),
-        },
+    token = await auth_service.create_session(
+        session,
+        user_id=row["id"],
+        active_org_id=active_org_id,
+        user_agent=request.headers.get("user-agent"),
+        ip=request.client.host if request.client else None,
     )
     await session.commit()
 
@@ -950,7 +689,7 @@ async def verify_email_otp(
             full_name=row["full_name"],
             is_active=row["is_active"],
             is_superuser=row["is_superuser"],
-            email_verified_at=row["email_verified_at"],
+            email_verified_at=email_verified_at,
             active_org_id=active_org_id,
         ),
     )

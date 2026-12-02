@@ -17,7 +17,7 @@ import hashlib
 import hmac
 import os
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, MultiFernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -29,23 +29,34 @@ _PII_FORMAT_VERSION = b"\x01"
 _NONCE_BYTES = 12
 
 
-def derive_key(purpose: str, *, length: int = 32) -> bytes:
+def derive_key(purpose: str, *, length: int = 32, secret: str | None = None) -> bytes:
     """Deriva chave de `length` bytes via HKDF-SHA256 isolada por `purpose`."""
     if not purpose:
         raise ValueError("purpose must not be empty")
+    master = settings.secret_key if secret is None else secret
     hkdf = HKDF(
         algorithm=hashes.SHA256(),
         length=length,
         salt=_HKDF_SALT,
         info=f"purpose:{purpose}".encode(),
     )
-    return hkdf.derive(settings.secret_key.encode("utf-8"))
+    return hkdf.derive(master.encode("utf-8"))
 
 
-def fernet_for(purpose: str) -> Fernet:
-    """Instancia `Fernet` com chave derivada exclusivamente para `purpose`."""
-    raw = derive_key(purpose, length=32)
-    return Fernet(base64.urlsafe_b64encode(raw))
+def fernet_for(purpose: str) -> MultiFernet:
+    """Instancia `MultiFernet` com chave derivada de `secret_key` e, se houver, `secret_key_previous`."""
+    fernets: list[Fernet] = [
+        Fernet(base64.urlsafe_b64encode(derive_key(purpose, length=32))),
+    ]
+    if settings.secret_key_previous:
+        fernets.append(
+            Fernet(
+                base64.urlsafe_b64encode(
+                    derive_key(purpose, length=32, secret=settings.secret_key_previous)
+                )
+            )
+        )
+    return MultiFernet(fernets)
 
 
 def encrypt_pii(plaintext: str, *, aad: str = "", purpose: str = "pii") -> bytes:
@@ -61,7 +72,7 @@ def encrypt_pii(plaintext: str, *, aad: str = "", purpose: str = "pii") -> bytes
 
 
 def decrypt_pii(token: bytes, *, aad: str = "", purpose: str = "pii") -> str:
-    """Decifra token produzido por `encrypt_pii`, validando versão e AAD."""
+    """Decifra token produzido por `encrypt_pii`, validando versão, AAD e chave anterior."""
     min_len = 1 + _NONCE_BYTES + 16
     if len(token) < min_len:
         raise ValueError("invalid encrypted PII payload")
@@ -70,17 +81,63 @@ def decrypt_pii(token: bytes, *, aad: str = "", purpose: str = "pii") -> str:
 
     nonce = token[1 : 1 + _NONCE_BYTES]
     ct = token[1 + _NONCE_BYTES :]
-    key = derive_key(purpose, length=32)
     aad_bytes = aad.encode("utf-8") if aad else None
+
+    secrets_to_try = [settings.secret_key]
+    if settings.secret_key_previous:
+        secrets_to_try.append(settings.secret_key_previous)
+
+    for candidate in secrets_to_try:
+        key = derive_key(purpose, length=32, secret=candidate)
+        try:
+            plain = AESGCM(key).decrypt(nonce, ct, aad_bytes)
+            return plain.decode("utf-8")
+        except Exception:  # noqa: BLE001 — tenta próxima chave na rotação antes de falhar
+            continue
+    raise ValueError("failed to decrypt PII payload")
+
+
+def is_pii_encrypted_with_current_key(token: bytes, *, aad: str = "", purpose: str = "pii") -> bool:
+    """True se o envelope AES-256-GCM já estiver cifrado com `settings.secret_key` atual."""
+    min_len = 1 + _NONCE_BYTES + 16
+    if len(token) < min_len or token[:1] != _PII_FORMAT_VERSION:
+        return False
+    nonce = token[1 : 1 + _NONCE_BYTES]
+    ct = token[1 + _NONCE_BYTES :]
+    aad_bytes = aad.encode("utf-8") if aad else None
+    key = derive_key(purpose, length=32)
     try:
-        plain = AESGCM(key).decrypt(nonce, ct, aad_bytes)
-    except Exception as exc:  # noqa: BLE001 — normaliza erro criptográfico em ValueError
-        raise ValueError("failed to decrypt PII payload") from exc
-    return plain.decode("utf-8")
+        AESGCM(key).decrypt(nonce, ct, aad_bytes)
+        return True
+    except Exception:  # noqa: BLE001 — chave diferente ou payload inválido retorna False
+        return False
 
 
-def blind_index(value: str, *, purpose: str = "blind-index", normalize: bool = True) -> str:
+def blind_index(
+    value: str,
+    *,
+    purpose: str = "blind-index",
+    normalize: bool = True,
+    secret: str | None = None,
+) -> str:
     """Gera índice cego determinístico (HMAC-SHA256 hex, 64 chars) para `value`."""
     normalized = value.strip().lower() if normalize else value
-    key = derive_key(purpose, length=32)
+    key = derive_key(purpose, length=32, secret=secret)
     return hmac.new(key, normalized.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def blind_index_candidates(
+    value: str, *, purpose: str = "blind-index", normalize: bool = True
+) -> tuple[str, ...]:
+    """Retorna os blind indexes da chave atual e da anterior (quando em rotação)."""
+    current = blind_index(value, purpose=purpose, normalize=normalize)
+    if settings.secret_key_previous:
+        prev = blind_index(
+            value,
+            purpose=purpose,
+            normalize=normalize,
+            secret=settings.secret_key_previous,
+        )
+        if prev != current:
+            return (current, prev)
+    return (current,)

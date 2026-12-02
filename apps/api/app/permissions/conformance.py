@@ -38,12 +38,14 @@ from app.permissions.types import Action, Actor, OrgRole, Resource, Role
 
 ADMIN_ID = UUID("00000000-0000-0000-0000-000000000001")
 MEMBER_ID = UUID("00000000-0000-0000-0000-000000000002")
+ORG_ADMIN_ID = UUID("00000000-0000-0000-0000-000000000004")
 OTHER_ID = UUID("00000000-0000-0000-0000-000000000003")
 ORG_ID = UUID("00000000-0000-0000-0000-000000000010")
 OTHER_ORG_ID = UUID("00000000-0000-0000-0000-000000000020")
 
 _ACTORS = {
     "admin": Actor(id=ADMIN_ID, role=Role.ADMIN, org_id=ORG_ID, org_role=OrgRole.OWNER),
+    "org_admin": Actor(id=ORG_ADMIN_ID, role=Role.MEMBER, org_id=ORG_ID, org_role=OrgRole.ADMIN),
     "member": Actor(id=MEMBER_ID, role=Role.MEMBER, org_id=ORG_ID, org_role=OrgRole.MEMBER),
 }
 _FIELD_CHECKS = (
@@ -59,8 +61,30 @@ _FIELD_CHECKS = (
 def _entities(actor_id: UUID) -> list[dict[str, str] | None]:
     return [
         None,
-        {"id": str(actor_id), "org_id": str(ORG_ID), "user_id": str(actor_id)},
-        {"id": str(OTHER_ID), "org_id": str(OTHER_ORG_ID), "user_id": str(OTHER_ID)},
+        {
+            "id": str(actor_id),
+            "org_id": str(ORG_ID),
+            "user_id": str(actor_id),
+            "role": "admin",
+        },
+        {
+            "id": str(OTHER_ID),
+            "org_id": str(ORG_ID),
+            "user_id": str(OTHER_ID),
+            "role": "owner",
+        },
+        {
+            "id": str(OTHER_ID),
+            "org_id": str(ORG_ID),
+            "user_id": str(OTHER_ID),
+            "role": "member",
+        },
+        {
+            "id": str(OTHER_ID),
+            "org_id": str(OTHER_ORG_ID),
+            "user_id": str(OTHER_ID),
+            "role": "member",
+        },
     ]
 
 

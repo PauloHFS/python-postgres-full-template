@@ -12,6 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from procrastinate.exceptions import JobAborted
 from procrastinate.jobs import Job
 
+from app.cli import extract_dead_letter_kwargs
 from app.core import jobs as jobs_core
 from app.core.observability import current_trace_id, inject_trace_context
 from app.jobs import app as jobs_app
@@ -268,3 +269,46 @@ async def test_register_task_propagates_and_strips_trace_context_when_not_declar
 
     assert result == "ok"
     assert captured_trace_id == expected_trace_id
+
+
+async def test_dead_letter_redacts_pii_and_encrypts_replay_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def _record(**kwargs: Any) -> int:
+        calls.append(kwargs)
+        return 1
+
+    monkeypatch.setattr(jobs_app, "record_dead_letter", _record)
+
+    @register_task("test", "pii-fail", max_retries=0)
+    async def pii_fail(ctx: Any, to: str, subject: str, text: str) -> None:
+        del ctx, to, subject, text
+        raise RuntimeError("smtp down")
+
+    ctx = SimpleNamespace(job=_job(job_id=777, attempts=0))
+    with pytest.raises(RuntimeError, match="smtp down"):
+        await pii_fail(ctx, to="alice@example.com", subject="Oi", text="token secreto")
+
+    stored_payload = calls[0]["payload"]
+    assert stored_payload["redacted"] is True
+    assert str(stored_payload["kwargs"]["to"]).startswith("fp:")
+    assert stored_payload["kwargs"]["text"] == "[REDACTED]"
+    assert "alice@example.com" not in str(stored_payload["replay_enc"])
+
+    recovered = extract_dead_letter_kwargs("test.pii-fail", 777, stored_payload)
+    assert recovered == {
+        "to": "alice@example.com",
+        "subject": "Oi",
+        "text": "token secreto",
+    }
+
+    # AAD impede replay com outro kind/job_id
+    with pytest.raises(ValueError):
+        extract_dead_letter_kwargs("test.pii-fail", 888, stored_payload)
+
+    # Payload redigido sem replay_enc deve falhar em vez de reenviar dados mascarados
+    without_replay = {k: v for k, v in stored_payload.items() if k != "replay_enc"}
+    with pytest.raises(ValueError, match="replay_enc"):
+        extract_dead_letter_kwargs("test.pii-fail", 777, without_replay)

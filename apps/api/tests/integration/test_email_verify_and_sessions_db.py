@@ -83,3 +83,43 @@ async def test_email_verification_and_require_flag(
     # CLI cleanup roda limpo contra tabelas reais
     counts = await run_cleanup()
     assert set(counts) >= {"auth_tokens", "sessions", "procrastinate_jobs"}
+
+
+async def test_email_otp_marks_email_verified(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    email = "otp-verify@example.com"
+    reg = await api_client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": "correct-horse-battery"},
+    )
+    assert reg.status_code == 201
+    uid = reg.json()["id"]
+    assert reg.json()["email_verified_at"] is None
+
+    code = "123456"
+    code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    email_digest = hashlib.sha256(email.encode("utf-8")).hexdigest()
+    await auth_tokens.put(
+        f"email_otp:{email_digest}",
+        "email_otp",
+        {"user_id": uid},
+        ttl_s=600,
+        secret_hash=code_hash,
+    )
+
+    resp = await api_client.post(
+        "/api/v1/auth/otp/email/verify",
+        json={"email": email, "code": code},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["user"]["email_verified_at"] is not None
+
+    verified_db = (
+        await db_session.execute(
+            text("SELECT email_verified_at FROM users WHERE id = :uid"),
+            {"uid": uid},
+        )
+    ).scalar_one()
+    assert verified_db is not None

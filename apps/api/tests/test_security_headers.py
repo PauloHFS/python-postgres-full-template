@@ -140,3 +140,25 @@ async def test_csrf_allows_same_origin_and_blocks_cross_origin_and_subdomain(
         headers=[(b"origin", b"https://evil.example.com")],
     )
     assert status_get == 200
+
+    # Authorization: Bearer sem cookie (M2M/mobile) não exige Origin
+    status_bearer, _, _ = await _run_asgi(
+        app,
+        method="POST",
+        path="/api/v1/orgs/00000000-0000-0000-0000-000000000001/files/presign-upload",
+        headers=[(b"authorization", b"Bearer app_sk_abc123")],
+    )
+    assert status_bearer == 200
+
+    # Bearer + cookie de sessão ainda exige Origin/Sec-Fetch-Site válido
+    status_bearer_cookie, _, _ = await _run_asgi(
+        app,
+        method="POST",
+        path="/api/v1/orgs/00000000-0000-0000-0000-000000000001/files/presign-upload",
+        headers=[
+            (b"authorization", b"Bearer app_sk_abc123"),
+            (b"cookie", b"__Host-app_session=xyz"),
+            (b"origin", b"https://evil.example.com"),
+        ],
+    )
+    assert status_bearer_cookie == 403

@@ -18,6 +18,7 @@ from sqlalchemy import text
 
 from app.api.schemas import HealthResponse
 from app.core.config import settings
+from app.core.oauth import list_enabled_oauth_providers
 from app.db.session import SessionLocal
 
 router = APIRouter()
@@ -32,9 +33,17 @@ class LivenessOut(BaseModel):
     status: Literal["ok"] = "ok"
 
 
+class OAuthProviderOut(BaseModel):
+    slug: str
+    name: str
+
+
 class AppConfigOut(BaseModel):
     app_name: str
     require_email_verification: bool
+    oauth_providers: list[OAuthProviderOut] = []
+    billing_enabled: bool = False
+    billing_provider: str = "none"
 
 
 @config_router.get("", response_model=AppConfigOut, summary="Public app configuration")
@@ -43,6 +52,11 @@ async def app_config() -> AppConfigOut:
     return AppConfigOut(
         app_name=settings.app_name,
         require_email_verification=settings.require_email_verification,
+        oauth_providers=[
+            OAuthProviderOut(slug=p.slug, name=p.name) for p in list_enabled_oauth_providers()
+        ],
+        billing_enabled=settings.billing_provider != "none",
+        billing_provider=settings.billing_provider,
     )
 
 

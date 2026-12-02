@@ -19,3 +19,11 @@ def test_password_min_length_rejects_values_above_schema_cap(value: int) -> None
     message = str(exc_info.value)
     assert "PASSWORD_MIN_LENGTH" in message
     assert "72" in message
+
+
+def test_worker_concurrency_bounds() -> None:
+    assert Settings(worker_concurrency=8).worker_concurrency == 8
+    with pytest.raises(ValidationError):
+        Settings(worker_concurrency=0)
+    with pytest.raises(ValidationError):
+        Settings(worker_concurrency=65)

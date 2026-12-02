@@ -27,6 +27,7 @@ via Procrastinate (`retention.cleanup`) e CLI (`python -m app.cli cleanup`).
 
 Idempotente: usa IF NOT EXISTS nos CREATE TABLE principais.
 """
+
 from typing import Sequence, Union
 
 from alembic import op
@@ -106,7 +107,7 @@ def upgrade() -> None:
         CREATE TABLE IF NOT EXISTS user_pii (
             user_id         UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
             email           CITEXT NOT NULL CONSTRAINT uq_user_pii_email UNIQUE,
-            password_hash   TEXT   NOT NULL,
+            password_hash   TEXT,
             full_name       TEXT,
             totp_secret_enc BYTEA,
             updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -186,6 +187,7 @@ def upgrade() -> None:
         CREATE TABLE IF NOT EXISTS auth_tokens (
             key          TEXT PRIMARY KEY,
             kind         TEXT NOT NULL,
+            user_id      UUID,
             secret_hash  TEXT,
             payload      JSONB NOT NULL,
             attempts     INTEGER NOT NULL DEFAULT 0,
@@ -194,6 +196,7 @@ def upgrade() -> None:
         );
     """)
     op.create_index("ix_auth_tokens_kind", "auth_tokens", ["kind"], if_not_exists=True)
+    op.create_index("ix_auth_tokens_user_id", "auth_tokens", ["user_id"], if_not_exists=True)
     op.create_index("ix_auth_tokens_expires_at", "auth_tokens", ["expires_at"], if_not_exists=True)
 
     # ---------- 5. rate_limits -----------------------------------------------
@@ -204,7 +207,9 @@ def upgrade() -> None:
             window_start TIMESTAMPTZ NOT NULL DEFAULT now()
         );
     """)
-    op.execute("CREATE INDEX IF NOT EXISTS ix_rate_limits_window_start ON rate_limits (window_start);")
+    op.execute(
+        "CREATE INDEX IF NOT EXISTS ix_rate_limits_window_start ON rate_limits (window_start);"
+    )
 
     # ---------- 6. jobs: rate limit por kind/chave + dead-letter queue ------
     op.execute("""
@@ -263,6 +268,20 @@ def upgrade() -> None:
     """)
     op.execute("CREATE INDEX IF NOT EXISTS ix_user_passkeys_user_id ON user_passkeys (user_id);")
 
+    # ---------- 7b. Identidades federadas (OAuth2 / OIDC opt-in) -------------
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS user_identities (
+            id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id          UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            provider         TEXT NOT NULL,
+            provider_subject TEXT NOT NULL,
+            created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+            last_login_at    TIMESTAMPTZ,
+            CONSTRAINT uq_user_identities_provider_subject UNIQUE (provider, provider_subject)
+        );
+    """)
+    op.create_index("ix_user_identities_user_id", "user_identities", ["user_id"], if_not_exists=True)
+
     # ---------- 8. LGPD: erasure_logs (tombstone) + audit_logs ---------------
     op.execute("""
         CREATE TABLE IF NOT EXISTS erasure_logs (
@@ -301,6 +320,108 @@ def upgrade() -> None:
     op.create_index("ix_audit_logs_actor_id", "audit_logs", ["actor_id"], if_not_exists=True)
     op.create_index("ix_audit_logs_org_id", "audit_logs", ["org_id"], if_not_exists=True)
     op.create_index("ix_audit_logs_created_at", "audit_logs", ["created_at"], if_not_exists=True)
+
+    # ---------- 8b. API Keys (M2M / Mobile) & Stored Files (S3/R2) -----------
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS api_keys (
+            id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            org_id       UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            created_by   UUID REFERENCES users(id) ON DELETE SET NULL,
+            name         TEXT NOT NULL,
+            key_prefix   TEXT NOT NULL,
+            key_hash     TEXT NOT NULL CONSTRAINT uq_api_keys_key_hash UNIQUE,
+            scopes       JSONB NOT NULL DEFAULT '[]'::jsonb,
+            expires_at   TIMESTAMPTZ,
+            last_used_at TIMESTAMPTZ,
+            revoked_at   TIMESTAMPTZ,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+    """)
+    op.create_index("ix_api_keys_org_id", "api_keys", ["org_id"], if_not_exists=True)
+    op.create_index("ix_api_keys_expires_at", "api_keys", ["expires_at"], if_not_exists=True)
+
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS stored_files (
+            id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            org_id       UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            uploaded_by  UUID REFERENCES users(id) ON DELETE SET NULL,
+            object_key   TEXT NOT NULL CONSTRAINT uq_stored_files_object_key UNIQUE,
+            filename     TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            size_bytes   BIGINT NOT NULL CONSTRAINT ck_stored_files_size_positive CHECK (size_bytes > 0),
+            status       TEXT NOT NULL DEFAULT 'pending'
+                         CONSTRAINT ck_stored_files_status CHECK (status IN ('pending', 'ready', 'deleted')),
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+            confirmed_at TIMESTAMPTZ
+        );
+    """)
+    op.create_index(
+        "ix_stored_files_org_status",
+        "stored_files",
+        ["org_id", "status", "created_at"],
+        if_not_exists=True,
+    )
+
+    # ---------- 8c. Webhooks idempotentes & Billing / Subscriptions -----------
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS webhook_events (
+            id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            provider     TEXT NOT NULL,
+            event_id     TEXT NOT NULL,
+            event_type   TEXT NOT NULL,
+            payload      JSONB NOT NULL,
+            status       TEXT NOT NULL DEFAULT 'pending'
+                         CONSTRAINT ck_webhook_events_status CHECK (status IN ('pending', 'processed', 'failed', 'ignored')),
+            attempts     INTEGER NOT NULL DEFAULT 0,
+            error        TEXT,
+            received_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+            processed_at TIMESTAMPTZ,
+            CONSTRAINT uq_webhook_events_provider_event UNIQUE (provider, event_id)
+        );
+    """)
+    op.create_index(
+        "ix_webhook_events_status_received",
+        "webhook_events",
+        ["status", "received_at"],
+        if_not_exists=True,
+    )
+
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS org_subscriptions (
+            id                       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            org_id                   UUID NOT NULL
+                                     CONSTRAINT uq_org_subscriptions_org_id UNIQUE
+                                     REFERENCES organizations(id) ON DELETE CASCADE,
+            provider                 TEXT NOT NULL DEFAULT 'manual',
+            external_customer_id     TEXT,
+            external_subscription_id TEXT,
+            plan_code                TEXT NOT NULL DEFAULT 'free',
+            status                   TEXT NOT NULL DEFAULT 'active'
+                                     CONSTRAINT ck_org_subscriptions_status CHECK (status IN ('trialing', 'active', 'past_due', 'canceled', 'unpaid')),
+            billing_type             TEXT,
+            current_period_end       TIMESTAMPTZ,
+            cancel_at_period_end     BOOLEAN NOT NULL DEFAULT FALSE,
+            entitlement_overrides    JSONB NOT NULL DEFAULT '{}'::jsonb,
+            created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+    """)
+    op.execute("DROP TRIGGER IF EXISTS trg_org_subscriptions_updated_at ON org_subscriptions;")
+    op.execute("""
+        CREATE TRIGGER trg_org_subscriptions_updated_at
+        BEFORE UPDATE ON org_subscriptions
+        FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    """)
+    op.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS ix_org_subscriptions_ext_sub
+        ON org_subscriptions (external_subscription_id)
+        WHERE external_subscription_id IS NOT NULL;
+    """)
+    op.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS ix_org_subscriptions_ext_cust
+        ON org_subscriptions (external_customer_id)
+        WHERE external_customer_id IS NOT NULL;
+    """)
 
     # Trigger genérico opt-in para futuras tabelas de negócio:
     # grava apenas o delta em `audit_logs`, omitindo colunas listadas em TG_ARGV.
@@ -373,10 +494,16 @@ def upgrade() -> None:
 # =============================================================================
 def downgrade() -> None:
     # As tabelas procrastinate_* são geridas pela lib; não as dropamos aqui.
+    op.execute("DROP TRIGGER IF EXISTS trg_org_subscriptions_updated_at ON org_subscriptions;")
+    op.execute("DROP TABLE IF EXISTS org_subscriptions;")
+    op.execute("DROP TABLE IF EXISTS webhook_events;")
+    op.execute("DROP TABLE IF EXISTS stored_files;")
+    op.execute("DROP TABLE IF EXISTS api_keys;")
     op.execute("DROP FUNCTION IF EXISTS audit_row_changes();")
     op.execute("DROP TABLE IF EXISTS audit_logs;")
     op.execute("DROP TABLE IF EXISTS erasure_logs;")
 
+    op.execute("DROP TABLE IF EXISTS user_identities;")
     op.execute("DROP TABLE IF EXISTS user_passkeys;")
     op.execute("DROP TABLE IF EXISTS totp_recovery_codes;")
 

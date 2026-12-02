@@ -44,6 +44,11 @@ async def test_core_tables_and_extensions_exist(db_session: AsyncSession) -> Non
         "dead_letters",
         "totp_recovery_codes",
         "user_passkeys",
+        "api_keys",
+        "stored_files",
+        "user_identities",
+        "webhook_events",
+        "org_subscriptions",
         "procrastinate_jobs",
     }.issubset(tables)
 

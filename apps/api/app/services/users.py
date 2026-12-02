@@ -15,24 +15,37 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import (
+    PageOut,
     UserDataExportOut,
+    UserExportIdentityOut,
     UserExportOrgOut,
     UserExportPasskeyOut,
     UserExportProfileOut,
     UserExportSessionOut,
     UserOut,
+    build_page,
 )
 from app.core.audit import record_audit
 from app.core.logging import get_logger
+from app.db.pagination import execute_scoped_page
 from app.permissions import Action, Actor, Resource, authorize, authorize_class, to_sql
 from app.permissions.types import Scalar
 from app.services.errors import NotFoundError
 
 log = get_logger("users")
 
+_COUNT_SQL = """
+SELECT COUNT(*)::int
+  FROM users u
+  JOIN user_pii p ON p.user_id = u.id
+ WHERE __SCOPE__
+   AND u.status = 'active'
+"""
+
 # `__SCOPE__` é substituído pelo predicado compilado da política (ver sql.py).
 _LIST_SQL = """
-SELECT u.id, p.email, p.full_name, u.is_active, u.is_superuser, u.email_verified_at
+SELECT u.id, p.email, p.full_name, u.is_active, u.is_superuser, u.email_verified_at,
+       (p.password_hash IS NOT NULL) AS has_password
   FROM users u
   JOIN user_pii p ON p.user_id = u.id
  WHERE __SCOPE__
@@ -63,7 +76,8 @@ UPDATE user_pii
 
 _SELECT_USER_OUT_SQL = text(
     """
-SELECT u.id, p.email, p.full_name, u.is_active, u.is_superuser, u.email_verified_at
+SELECT u.id, p.email, p.full_name, u.is_active, u.is_superuser, u.email_verified_at,
+       (p.password_hash IS NOT NULL) AS has_password
   FROM users u
   JOIN user_pii p ON p.user_id = u.id
  WHERE u.id = :id
@@ -117,19 +131,19 @@ _UPDATABLE = ("full_name", "is_active", "is_superuser")
 
 async def list_users(
     session: AsyncSession, actor: Actor, *, limit: int, offset: int
-) -> list[UserOut]:
+) -> PageOut[UserOut]:
     authorize_class(actor, Action.LIST, Resource.USER)
     scope = to_sql(actor, Action.READ, Resource.USER, alias="u")
-    rows = (
-        (
-            await session.execute(
-                scope.apply(_LIST_SQL), {**scope.params, "lim": limit, "off": offset}
-            )
-        )
-        .mappings()
-        .all()
+    rows, total = await execute_scoped_page(
+        session,
+        scope=scope,
+        count_sql=_COUNT_SQL,
+        list_sql=_LIST_SQL,
+        limit=limit,
+        offset=offset,
     )
-    return [UserOut.model_validate(dict(r)) for r in rows]
+    items = [UserOut.model_validate(r) for r in rows]
+    return build_page(items, total=total, limit=limit, offset=offset)
 
 
 async def update_user(
@@ -212,8 +226,8 @@ async def erase_user_data(
     )
     await session.execute(text("DELETE FROM user_passkeys WHERE user_id = :uid"), {"uid": user_id})
     await session.execute(
-        text("DELETE FROM auth_tokens WHERE payload->>'user_id' = :uid_str"),
-        {"uid_str": str(user_id)},
+        text("DELETE FROM auth_tokens WHERE user_id = :uid"),
+        {"uid": user_id},
     )
     await session.execute(text("DELETE FROM user_pii WHERE user_id = :uid"), {"uid": user_id})
     await session.execute(
@@ -387,6 +401,23 @@ async def export_user_data(
         .mappings()
         .all()
     )
+    identity_rows = (
+        (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, provider, created_at, last_login_at
+                      FROM user_identities
+                     WHERE user_id = :uid
+                     ORDER BY created_at ASC
+                    """
+                ),
+                {"uid": user_id},
+            )
+        )
+        .mappings()
+        .all()
+    )
 
     await record_audit(
         session,
@@ -437,5 +468,14 @@ async def export_user_data(
                 last_used_at=r["last_used_at"],
             )
             for r in passkey_rows
+        ],
+        identities=[
+            UserExportIdentityOut(
+                id=r["id"],
+                provider=r["provider"],
+                created_at=r["created_at"],
+                last_login_at=r["last_login_at"],
+            )
+            for r in identity_rows
         ],
     )

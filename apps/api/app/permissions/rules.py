@@ -54,10 +54,9 @@ _IS_SELF = eq(res("id"), actor("id"))
 _HAS_ACTIVE_ORG = not_(eq(actor("org_id"), lit(None)))
 _SAME_ORG = all_of(_HAS_ACTIVE_ORG, eq(res("org_id"), actor("org_id")))
 _IS_ORG_OWNER = eq(actor("org_role"), lit(OrgRole.OWNER.value))
-_IS_ORG_ADMIN_OR_OWNER = any_of(
-    eq(actor("org_role"), lit(OrgRole.OWNER.value)),
-    eq(actor("org_role"), lit(OrgRole.ADMIN.value)),
-)
+_IS_ORG_ADMIN = eq(actor("org_role"), lit(OrgRole.ADMIN.value))
+_IS_ORG_ADMIN_OR_OWNER = any_of(_IS_ORG_OWNER, _IS_ORG_ADMIN)
+_TARGET_NOT_OWNER = ne(res("role"), lit(OrgRole.OWNER.value))
 
 RULES: tuple[Rule, ...] = (
     # --- user -------------------------------------------------------------
@@ -121,17 +120,81 @@ RULES: tuple[Rule, ...] = (
         resource=Resource.MEMBERSHIP,
         action=Action.UPDATE,
         roles=_ALL_ROLES,
-        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+        when=all_of(_SAME_ORG, _IS_ORG_OWNER),
+        fields=frozenset({"role"}),
+    ),
+    Rule(
+        resource=Resource.MEMBERSHIP,
+        action=Action.UPDATE,
+        roles=_ALL_ROLES,
+        when=all_of(
+            _SAME_ORG,
+            _IS_ORG_ADMIN,
+            _TARGET_NOT_OWNER,
+            ne(res("user_id"), actor("id")),
+        ),
         fields=frozenset({"role"}),
     ),
     Rule(
         resource=Resource.MEMBERSHIP,
         action=Action.DELETE,
         roles=_ALL_ROLES,
-        when=any_of(
-            all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
-            all_of(_SAME_ORG, eq(res("user_id"), actor("id"))),
-        ),
+        when=all_of(_SAME_ORG, _IS_ORG_OWNER),
+    ),
+    Rule(
+        resource=Resource.MEMBERSHIP,
+        action=Action.DELETE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN, _TARGET_NOT_OWNER),
+    ),
+    Rule(
+        resource=Resource.MEMBERSHIP,
+        action=Action.DELETE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, eq(res("user_id"), actor("id"))),
+    ),
+    # --- api_key (M2M / mobile por organização) ---------------------------
+    Rule(
+        resource=Resource.API_KEY,
+        action=Action.LIST,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+    ),
+    Rule(
+        resource=Resource.API_KEY,
+        action=Action.READ,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+    ),
+    Rule(
+        resource=Resource.API_KEY,
+        action=Action.CREATE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+    ),
+    Rule(
+        resource=Resource.API_KEY,
+        action=Action.DELETE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+    ),
+    # --- file (Object Storage S3/R2 por organização) ----------------------
+    Rule(resource=Resource.FILE, action=Action.LIST, roles=_ALL_ROLES, when=_SAME_ORG),
+    Rule(resource=Resource.FILE, action=Action.READ, roles=_ALL_ROLES, when=_SAME_ORG),
+    Rule(resource=Resource.FILE, action=Action.CREATE, roles=_ALL_ROLES, when=_SAME_ORG),
+    Rule(resource=Resource.FILE, action=Action.DELETE, roles=_ALL_ROLES, when=_SAME_ORG),
+    # --- billing (assinatura e uso por organização) -----------------------
+    Rule(
+        resource=Resource.BILLING,
+        action=Action.READ,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_ADMIN_OR_OWNER),
+    ),
+    Rule(
+        resource=Resource.BILLING,
+        action=Action.UPDATE,
+        roles=_ALL_ROLES,
+        when=all_of(_SAME_ORG, _IS_ORG_OWNER),
     ),
 )
 
@@ -165,5 +228,17 @@ RESOURCE_COLUMNS: dict[Resource, dict[str, Column]] = {
         "org_id": Column("org_id", "uuid"),
         "user_id": Column("user_id", "uuid"),
         "role": Column("role", "text"),
+    },
+    Resource.API_KEY: {
+        "id": Column("id", "uuid"),
+        "org_id": Column("org_id", "uuid"),
+    },
+    Resource.FILE: {
+        "id": Column("id", "uuid"),
+        "org_id": Column("org_id", "uuid"),
+    },
+    Resource.BILLING: {
+        "id": Column("id", "uuid"),
+        "org_id": Column("org_id", "uuid"),
     },
 }

@@ -44,22 +44,48 @@ def asyncpg_ssl_connect_args(sslmode: str | None) -> dict[str, Any]:
     return {"ssl": mode}
 
 
+def _parse_non_negative_int(raw: str, param_name: str) -> int:
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{param_name} inválido: {raw!r}") from exc
+    if value < 0:
+        raise ValueError(f"{param_name} deve ser >= 0: {raw!r}")
+    return value
+
+
 def split_asyncpg_dsn_and_ssl(
-    dsn: str, default_sslmode: str | None = None
+    dsn: str,
+    default_sslmode: str | None = None,
+    *,
+    default_statement_cache_size: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Remove `sslmode` da query string de uma DSN `asyncpg` e converte em `connect_args`."""
+    """Extrai `sslmode` e cache de prepared statements da DSN `asyncpg` para `connect_args`."""
     parts = urlsplit(dsn)
     pairs = parse_qsl(parts.query, keep_blank_values=True)
     extracted_sslmode: str | None = None
+    extracted_stmt_cache: int | None = None
     filtered: list[tuple[str, str]] = []
     for k, v in pairs:
-        if k.lower() == "sslmode":
+        low = k.lower()
+        if low == "sslmode":
             extracted_sslmode = v
+        elif low in {"statement_cache_size", "prepared_statement_cache_size"}:
+            extracted_stmt_cache = _parse_non_negative_int(v, k)
         else:
             filtered.append((k, v))
     effective_sslmode = extracted_sslmode if extracted_sslmode is not None else default_sslmode
+    effective_stmt_cache = (
+        extracted_stmt_cache if extracted_stmt_cache is not None else default_statement_cache_size
+    )
     clean_dsn = urlunsplit(parts._replace(query=urlencode(filtered)))
-    return clean_dsn, asyncpg_ssl_connect_args(effective_sslmode)
+    connect_args = asyncpg_ssl_connect_args(effective_sslmode)
+    if effective_stmt_cache is not None:
+        # asyncpg usa `statement_cache_size`; dialeto SQLAlchemy usa `prepared_statement_cache_size`.
+        # Passamos ambos em connect_args para desabilitar cache em poolers (ex.: Supavisor/RDS Proxy).
+        connect_args["statement_cache_size"] = effective_stmt_cache
+        connect_args["prepared_statement_cache_size"] = effective_stmt_cache
+    return clean_dsn, connect_args
 
 
 def _api_dsn_and_connect_args() -> tuple[str, dict[str, Any]]:
@@ -70,8 +96,16 @@ def _api_dsn_and_connect_args() -> tuple[str, dict[str, Any]]:
     DSN do pooler já trouxer `sslmode`, ele é extraído e respeitado.
     """
     if settings.database_url_pooler:
-        return split_asyncpg_dsn_and_ssl(settings.database_url_pooler, None)
-    return split_asyncpg_dsn_and_ssl(settings.database_url_async, settings.db_sslmode)
+        return split_asyncpg_dsn_and_ssl(
+            settings.database_url_pooler,
+            None,
+            default_statement_cache_size=settings.db_statement_cache_size,
+        )
+    return split_asyncpg_dsn_and_ssl(
+        settings.database_url_async,
+        settings.db_sslmode,
+        default_statement_cache_size=settings.db_statement_cache_size,
+    )
 
 
 def _make_engine() -> AsyncEngine:
@@ -82,6 +116,7 @@ def _make_engine() -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout,
+        pool_recycle=settings.effective_db_pool_recycle,
         pool_pre_ping=True,
         future=True,
         echo=False,

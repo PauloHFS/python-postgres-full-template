@@ -39,6 +39,9 @@ class Resource(StrEnum):
     EMAIL = "email"
     ORGANIZATION = "organization"
     MEMBERSHIP = "membership"
+    API_KEY = "api_key"
+    FILE = "file"
+    BILLING = "billing"
 
 
 @dataclass(frozen=True, slots=True)

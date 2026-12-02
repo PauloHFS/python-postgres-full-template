@@ -21,6 +21,7 @@ from app.permissions import (
     to_sql,
 )
 from app.permissions.conformance import render
+from app.permissions.sql import _filter_used_params  # pyright: ignore[reportPrivateUsage]
 
 
 def test_conformance_fixture_is_in_sync() -> None:
@@ -124,3 +125,75 @@ def test_multitenant_org_and_membership_permissions() -> None:
 
     no_org_scope = to_sql(no_org, Action.READ, Resource.MEMBERSHIP)
     assert no_org_scope.clause == "FALSE"
+
+
+def test_org_admin_hierarchy_prevents_owner_escalation_and_removal() -> None:
+    org_id = uuid4()
+    admin_uid = uuid4()
+    owner_uid = uuid4()
+    member_uid = uuid4()
+
+    owner = Actor(id=owner_uid, role=Role.MEMBER, org_id=org_id, org_role=OrgRole.OWNER)
+    org_admin = Actor(id=admin_uid, role=Role.MEMBER, org_id=org_id, org_role=OrgRole.ADMIN)
+
+    # Admin NÃO pode alterar papel nem remover owner, nem alterar o próprio papel.
+    assert not can(
+        org_admin,
+        Action.UPDATE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": owner_uid, "role": "owner"},
+    )
+    assert not can(
+        org_admin,
+        Action.DELETE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": owner_uid, "role": "owner"},
+    )
+    assert not can(
+        org_admin,
+        Action.UPDATE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": admin_uid, "role": "admin"},
+    )
+
+    # Admin pode alterar/remover membros comuns e sair da própria org.
+    assert can(
+        org_admin,
+        Action.UPDATE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": member_uid, "role": "member"},
+    )
+    assert can(
+        org_admin,
+        Action.DELETE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": member_uid, "role": "member"},
+    )
+    assert can(
+        org_admin,
+        Action.DELETE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": admin_uid, "role": "admin"},
+    )
+
+    # Owner pode gerenciar qualquer membro (inclusive outro owner) e editar/deletar a org.
+    assert can(
+        owner,
+        Action.UPDATE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": admin_uid, "role": "admin"},
+    )
+    assert can(owner, Action.UPDATE, Resource.ORGANIZATION, {"org_id": org_id})
+    assert can(owner, Action.DELETE, Resource.ORGANIZATION, {"org_id": org_id})
+    assert can(org_admin, Action.UPDATE, Resource.ORGANIZATION, {"org_id": org_id})
+    assert not can(org_admin, Action.DELETE, Resource.ORGANIZATION, {"org_id": org_id})
+
+
+def test_sql_filter_used_params_handles_delimiters_without_prefix_collision() -> None:
+    params = {"perm_1": "a", "perm_10": "b", "perm_2": "c"}
+    assert _filter_used_params("id IN (:perm_10)", params) == {"perm_10": "b"}
+    assert _filter_used_params("id = :perm_1", params) == {"perm_1": "a"}
+    assert _filter_used_params("id IN (:perm_1, :perm_2)", params) == {
+        "perm_1": "a",
+        "perm_2": "c",
+    }

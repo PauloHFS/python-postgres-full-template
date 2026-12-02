@@ -20,7 +20,7 @@ def test_uuid_ossp_is_not_required() -> None:
     assert "uuid_generate_v4" not in SOURCE
     assert 'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"' not in SOURCE
     assert "CREATE EXTENSION IF NOT EXISTS uuid-ossp" not in SOURCE
-    assert SOURCE.count("DEFAULT gen_random_uuid()") == 7
+    assert SOURCE.count("DEFAULT gen_random_uuid()") == 12
 
 
 def test_required_citext_is_still_created() -> None:
@@ -35,5 +35,15 @@ def test_pg_cron_is_not_used_in_baseline() -> None:
 
 
 def test_pii_vault_and_lgpd_tables_present() -> None:
-    for table in ("CREATE TABLE IF NOT EXISTS user_pii", "erasure_logs", "audit_logs"):
+    for table in (
+        "CREATE TABLE IF NOT EXISTS user_pii",
+        "erasure_logs",
+        "audit_logs",
+        "CREATE TABLE IF NOT EXISTS api_keys",
+        "CREATE TABLE IF NOT EXISTS stored_files",
+        "CREATE TABLE IF NOT EXISTS user_identities",
+        "CREATE TABLE IF NOT EXISTS webhook_events",
+        "CREATE TABLE IF NOT EXISTS org_subscriptions",
+    ):
         assert table in SOURCE
+    assert "ix_auth_tokens_user_id" in SOURCE

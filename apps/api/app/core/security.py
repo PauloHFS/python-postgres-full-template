@@ -75,6 +75,19 @@ def hash_session_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def generate_api_key(slug: str) -> tuple[str, str, str]:
+    """Gera API Key opaca `<slug>_sk_<token>`, prefixo legível e hash SHA-256."""
+    clean_slug = slug.strip().lower() or "app"
+    raw_key = f"{clean_slug}_sk_{secrets.token_urlsafe(32)}"
+    prefix = raw_key[: len(clean_slug) + 12]
+    return raw_key, prefix, hash_api_key(raw_key)
+
+
+def hash_api_key(raw_key: str) -> str:
+    """Hash SHA-256 da API Key para armazenamento/lookup O(1)."""
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
 def session_expiry(now: datetime | None = None) -> datetime:
     now = now or datetime.now(UTC)
     return now + timedelta(seconds=settings.session_ttl_seconds)

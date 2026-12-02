@@ -126,6 +126,7 @@ async def test_verify_email_otp_enforces_2fa_when_enabled(
                         "is_superuser": False,
                         "is_active": True,
                         "totp_enabled": True,
+                        "email_verified_at": datetime.now(UTC),
                     }
                 )
             return _MappingResult(scalar=None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 from datetime import datetime
@@ -9,17 +10,27 @@ from typing import Any, cast
 from uuid import UUID
 
 from fastapi import HTTPException, status
+from opentelemetry import trace
 from pydantic import BaseModel
 from sqlalchemy import CursorResult, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.billing.entitlements import enforce_quota
+from app.core import auth_tokens
 from app.core.audit import record_audit
+from app.core.config import settings
+from app.core.crypto import blind_index
 from app.core.logging import get_logger
+from app.core.observability import inject_trace_context
+from app.core.realtime import publish_event
+from app.jobs.app import defer_job
+from app.jobs.tasks.email import send_email
 from app.permissions import (
     Action,
     Actor,
     OrgRole,
+    PermissionDenied,
     Resource,
     authorize,
     authorize_class,
@@ -118,6 +129,7 @@ async def create_personal_org(
     return org_id
 
 
+# nosemgrep: multitenant-list-requires-scope -- lista apenas orgs em que `m.user_id = :uid` (escopo do próprio ator, não de um tenant específico)
 async def list_my_orgs(
     session: AsyncSession,
     actor: Actor,
@@ -295,80 +307,294 @@ async def list_org_members(
     ]
 
 
-async def add_org_member(
+_ORG_INVITE_TTL_S = 60 * 60 * 24 * 7  # 7 dias
+_ORG_UPDATABLE = ("name", "slug")
+
+
+def _hash_invite_value(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+async def update_org(
+    session: AsyncSession,
+    actor: Actor,
+    *,
+    org_id: UUID,
+    changes: dict[str, str],
+) -> OrgMembershipOut:
+    """Atualiza nome/slug da organização ativa respeitando ABAC e unicidade de slug."""
+    unknown = set(changes) - set(_ORG_UPDATABLE)
+    if unknown:
+        raise ValueError(f"campos não atualizáveis: {sorted(unknown)}")
+    authorize(
+        actor, Action.UPDATE, Resource.ORGANIZATION, {"org_id": org_id}, fields=changes.keys()
+    )
+
+    set_name = "name" in changes
+    set_slug = "slug" in changes
+    clean_name = changes["name"].strip() if set_name else None
+    clean_slug = _slugify(changes["slug"]) if set_slug else None
+
+    try:
+        row = (
+            (
+                await session.execute(
+                    text(
+                        """
+                        UPDATE organizations
+                           SET name = CASE WHEN :set_name THEN CAST(:name AS text) ELSE name END,
+                               slug = CASE WHEN :set_slug THEN CAST(:slug AS citext) ELSE slug END,
+                               updated_at = now()
+                         WHERE id = :oid
+                        RETURNING id, name, slug, created_at
+                        """
+                    ),
+                    {
+                        "oid": org_id,
+                        "set_name": set_name,
+                        "name": clean_name,
+                        "set_slug": set_slug,
+                        "slug": clean_slug,
+                    },
+                )
+            )
+            .mappings()
+            .first()
+        )
+    except IntegrityError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="organization slug already exists",
+        ) from None
+
+    if row is None:
+        raise NotFoundError("organization")
+
+    await record_audit(
+        session,
+        entity_type="organization",
+        entity_id=org_id,
+        action="org.updated",
+        actor_id=actor.id,
+        org_id=org_id,
+        metadata={"fields": sorted(changes)},
+    )
+    await session.commit()
+    log.info("orgs.updated", org_id=str(org_id), actor_id=str(actor.id), fields=sorted(changes))
+    return OrgMembershipOut(
+        id=row["id"],
+        name=row["name"],
+        slug=str(row["slug"]),
+        role=actor.org_role or OrgRole.OWNER,
+        is_active_org=(actor.org_id == org_id),
+        created_at=row["created_at"],
+    )
+
+
+async def delete_org(
+    session: AsyncSession,
+    actor: Actor,
+    *,
+    org_id: UUID,
+) -> None:
+    """Exclui a organização ativa (somente owner). Cascateia memberships; sessões viram NULL."""
+    authorize(actor, Action.DELETE, Resource.ORGANIZATION, {"org_id": org_id})
+    res = cast(
+        CursorResult[Any],
+        await session.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id}),
+    )
+    if not res.rowcount:
+        raise NotFoundError("organization")
+    await record_audit(
+        session,
+        entity_type="organization",
+        entity_id=org_id,
+        action="org.deleted",
+        actor_id=actor.id,
+        org_id=None,
+    )
+    await session.commit()
+    log.info("orgs.deleted", org_id=str(org_id), actor_id=str(actor.id))
+
+
+async def invite_org_member(
     session: AsyncSession,
     actor: Actor,
     *,
     org_id: UUID,
     email: str,
     role: OrgRole,
-) -> MemberOut:
+) -> None:
+    """Emite convite por e-mail sem vazar existência ou PII de terceiros."""
     authorize(actor, Action.CREATE, Resource.MEMBERSHIP, {"org_id": org_id})
-    user_row = (
+    if role == OrgRole.OWNER and actor.org_role != OrgRole.OWNER:
+        raise PermissionDenied(Action.CREATE, Resource.MEMBERSHIP, "only owners can invite owners")
+
+    org_row = (
         (
             await session.execute(
-                text(
-                    "SELECT u.id, p.email, p.full_name, u.is_active "
-                    "FROM users u "
-                    "JOIN user_pii p ON p.user_id = u.id "
-                    "WHERE p.email = :e AND u.status = 'active'"
-                ),
-                {"e": email},
+                text("SELECT name FROM organizations WHERE id = :oid"),
+                {"oid": org_id},
             )
         )
         .mappings()
         .first()
     )
-    if user_row is None or not user_row["is_active"]:
-        raise NotFoundError("user")
+    if org_row is None:
+        raise NotFoundError("organization")
+
+    members_count = (
+        await session.execute(
+            text("SELECT COUNT(*)::int FROM memberships WHERE org_id = :oid"),
+            {"oid": org_id},
+        )
+    ).scalar_one()
+    await enforce_quota(session, org_id, "max_members", int(members_count or 0))
+
+    email_norm = email.strip().lower()
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_invite_value(raw_token)
+    email_hash = _hash_invite_value(email_norm)
+
+    await auth_tokens.put(
+        f"org_invite:{token_hash}",
+        "org_invite",
+        {
+            "org_id": str(org_id),
+            "role": role.value,
+            "invited_by": str(actor.id),
+        },
+        ttl_s=_ORG_INVITE_TTL_S,
+        secret_hash=email_hash,
+    )
+
+    accept_url = f"{settings.web_origin.rstrip('/')}/accept-invite?token={raw_token}"
+    tracer = trace.get_tracer("app.api")
+    with tracer.start_as_current_span("orgs.invite.send"):
+        job_payload = inject_trace_context(
+            {
+                "to": email_norm,
+                "subject": f"Convite para {org_row['name']} — {settings.app_name}",
+                "text": (
+                    f"Você foi convidado para participar da organização {org_row['name']} "
+                    f"como {role.value}.\n\n"
+                    f"Acesse o link abaixo com este mesmo e-mail para aceitar (válido por 7 dias):\n"
+                    f"{accept_url}\n"
+                ),
+            }
+        )
+        recipient_key = blind_index(email_norm, purpose="org-invite")[:16]
+        await defer_job(
+            send_email,
+            rate_limit_kind="email.send",
+            rate_limit_key=f"org_invite:{org_id}:{recipient_key}",
+            rate_limit_limit=5,
+            rate_limit_window_s=3600,
+            **job_payload,
+        )
+
+    await record_audit(
+        session,
+        entity_type="organization",
+        entity_id=org_id,
+        action="org.invite_sent",
+        actor_id=actor.id,
+        org_id=org_id,
+        metadata={"role": role.value},
+    )
+    await session.commit()
+    log.info("orgs.invite_sent", org_id=str(org_id), actor_id=str(actor.id), role=role.value)
+
+
+async def accept_org_invite(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    user_email: str,
+    session_id: UUID,
+    token: str,
+) -> OrgMembershipOut:
+    """Consome convite vinculado ao e-mail autenticado e cria a membership."""
+    token_hash = _hash_invite_value(token.strip())
+    email_hash = _hash_invite_value(user_email.strip().lower())
+    data = await auth_tokens.pop_if_secret_match(
+        f"org_invite:{token_hash}",
+        "org_invite",
+        email_hash,
+        max_attempts=5,
+    )
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="invalid or expired invite",
+        )
+
+    raw_org_id = data.get("org_id")
+    raw_role = data.get("role")
+    if not isinstance(raw_org_id, str) or not isinstance(raw_role, str):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid invite")
+
+    org_id = UUID(raw_org_id)
+    role = OrgRole(raw_role)
+
+    org_row = (
+        (
+            await session.execute(
+                text("SELECT id, name, slug, created_at FROM organizations WHERE id = :oid"),
+                {"oid": org_id},
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if org_row is None:
+        raise NotFoundError("organization")
 
     try:
-        mem_row = (
-            (
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO memberships (org_id, user_id, role)
-                        VALUES (:oid, :uid, :role)
-                        RETURNING created_at
-                        """
-                    ),
-                    {"oid": org_id, "uid": user_row["id"], "role": role.value},
-                )
-            )
-            .mappings()
-            .first()
+        await session.execute(
+            text(
+                """
+                INSERT INTO memberships (org_id, user_id, role)
+                VALUES (:oid, :uid, :role)
+                """
+            ),
+            {"oid": org_id, "uid": user_id, "role": role.value},
         )
-        await record_audit(
-            session,
-            entity_type="membership",
-            entity_id=user_row["id"],
-            action="membership.created",
-            actor_id=actor.id,
-            org_id=org_id,
-            metadata={"role": role.value},
-        )
-        await session.commit()
     except IntegrityError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="user is already a member",
         ) from None
 
-    if mem_row is None:
-        raise RuntimeError("falha ao adicionar membro")
-    log.info(
-        "orgs.member_added",
-        org_id=str(org_id),
-        target_user_id=str(user_row["id"]),
-        role=role.value,
+    await session.execute(
+        text("UPDATE sessions SET active_org_id = :oid WHERE id = :sid AND user_id = :uid"),
+        {"oid": org_id, "sid": session_id, "uid": user_id},
     )
-    return MemberOut(
-        user_id=user_row["id"],
-        email=str(user_row["email"]),
-        full_name=user_row["full_name"],
+    await record_audit(
+        session,
+        entity_type="membership",
+        entity_id=user_id,
+        action="membership.invite_accepted",
+        actor_id=user_id,
+        org_id=org_id,
+        metadata={"role": role.value},
+    )
+    await publish_event(
+        session,
+        event_type="org.member_changed",
+        org_id=org_id,
+        user_id=user_id,
+        entity_id=user_id,
+    )
+    await session.commit()
+    log.info("orgs.invite_accepted", org_id=str(org_id), user_id=str(user_id), role=role.value)
+    return OrgMembershipOut(
+        id=org_row["id"],
+        name=org_row["name"],
+        slug=str(org_row["slug"]),
         role=role,
-        joined_at=mem_row["created_at"],
+        is_active_org=True,
+        created_at=org_row["created_at"],
     )
 
 
@@ -397,13 +623,9 @@ async def update_org_member_role(
     member_user_id: UUID,
     new_role: OrgRole,
 ) -> MemberOut:
-    authorize(
-        actor,
-        Action.UPDATE,
-        Resource.MEMBERSHIP,
-        {"org_id": org_id, "user_id": member_user_id},
-        fields=["role"],
-    )
+    # Bloqueia acesso cross-org antes de revelar existência do alvo (403 vs 404).
+    authorize(actor, Action.READ, Resource.ORGANIZATION, {"org_id": org_id})
+
     current = (
         (
             await session.execute(
@@ -424,6 +646,18 @@ async def update_org_member_role(
     )
     if current is None:
         raise NotFoundError("membership")
+
+    authorize(
+        actor,
+        Action.UPDATE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": member_user_id, "role": current["role"]},
+        fields=["role"],
+    )
+    if new_role == OrgRole.OWNER and actor.org_role != OrgRole.OWNER:
+        raise PermissionDenied(
+            Action.UPDATE, Resource.MEMBERSHIP, "only owners can assign owner role"
+        )
 
     if (
         current["role"] == OrgRole.OWNER.value
@@ -448,6 +682,13 @@ async def update_org_member_role(
         org_id=org_id,
         metadata={"previous_role": current["role"], "new_role": new_role.value},
     )
+    await publish_event(
+        session,
+        event_type="org.member_changed",
+        org_id=org_id,
+        user_id=member_user_id,
+        entity_id=member_user_id,
+    )
     await session.commit()
     log.info(
         "orgs.member_updated",
@@ -471,12 +712,8 @@ async def remove_org_member(
     org_id: UUID,
     member_user_id: UUID,
 ) -> None:
-    authorize(
-        actor,
-        Action.DELETE,
-        Resource.MEMBERSHIP,
-        {"org_id": org_id, "user_id": member_user_id},
-    )
+    authorize(actor, Action.READ, Resource.ORGANIZATION, {"org_id": org_id})
+
     current = (
         (
             await session.execute(
@@ -489,6 +726,13 @@ async def remove_org_member(
     )
     if current is None:
         raise NotFoundError("membership")
+
+    authorize(
+        actor,
+        Action.DELETE,
+        Resource.MEMBERSHIP,
+        {"org_id": org_id, "user_id": member_user_id, "role": current["role"]},
+    )
     if current["role"] == OrgRole.OWNER.value and await _owner_count(session, org_id) <= 1:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -518,6 +762,13 @@ async def remove_org_member(
             actor_id=actor.id,
             org_id=org_id,
             metadata={"role": current["role"]},
+        )
+        await publish_event(
+            session,
+            event_type="org.member_changed",
+            org_id=org_id,
+            user_id=member_user_id,
+            entity_id=member_user_id,
         )
     await session.commit()
     log.info("orgs.member_removed", org_id=str(org_id), target_user_id=str(member_user_id))

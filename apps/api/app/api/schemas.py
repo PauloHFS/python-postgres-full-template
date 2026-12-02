@@ -49,6 +49,7 @@ class UserOut(BaseModel):
     is_superuser: bool
     email_verified_at: datetime | None = None
     active_org_id: UUID | None = None
+    has_password: bool = True
 
 
 class UserUpdateIn(BaseModel):
@@ -63,7 +64,7 @@ class UserUpdateIn(BaseModel):
     @model_validator(mode="after")
     def _non_empty(self) -> UserUpdateIn:
         if not self.model_fields_set:
-            raise ValueError("informe ao menos um campo")
+            raise ValueError("at least one field must be provided")
         return self
 
 
@@ -74,6 +75,26 @@ class HealthResponse(BaseModel):
 
 class OkOut(BaseModel):
     ok: bool
+
+
+class PageOut[T](BaseModel):
+    """Envelope padrão de listagens paginadas."""
+
+    items: list[T]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
+def build_page[T](items: list[T], *, total: int, limit: int, offset: int) -> PageOut[T]:
+    return PageOut(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(items)) < total,
+    )
 
 
 class UserExportProfileOut(BaseModel):
@@ -110,9 +131,17 @@ class UserExportPasskeyOut(BaseModel):
     last_used_at: datetime | None
 
 
+class UserExportIdentityOut(BaseModel):
+    id: UUID
+    provider: str
+    created_at: datetime
+    last_login_at: datetime | None = None
+
+
 class UserDataExportOut(BaseModel):
     exported_at: datetime
     profile: UserExportProfileOut
     organizations: list[UserExportOrgOut]
     sessions: list[UserExportSessionOut]
     passkeys: list[UserExportPasskeyOut]
+    identities: list[UserExportIdentityOut] = []

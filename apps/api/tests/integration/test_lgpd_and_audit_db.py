@@ -163,6 +163,7 @@ async def test_legal_hold_and_shared_org_owner_block_erasure(
         json={"email": "hold-member@example.com", "password": "correct-horse-battery"},
     )
     assert r_member.status_code == 201
+    member_id = r_member.json()["id"]
 
     login = await api_client.post(
         "/api/v1/auth/login",
@@ -173,11 +174,11 @@ async def test_legal_hold_and_shared_org_owner_block_erasure(
     org = await api_client.post("/api/v1/orgs", json={"name": "Shared Co", "slug": "shared-co"})
     assert org.status_code == 201
     org_id = org.json()["id"]
-    added = await api_client.post(
-        f"/api/v1/orgs/{org_id}/members",
-        json={"email": "hold-member@example.com", "role": "member"},
+    await db_session.execute(
+        text("INSERT INTO memberships (org_id, user_id, role) VALUES (:oid, :uid, 'member')"),
+        {"oid": org_id, "uid": member_id},
     )
-    assert added.status_code == 201
+    await db_session.commit()
 
     reauth = await api_client.post(
         "/api/v1/auth/reauth",

@@ -87,3 +87,29 @@ async def test_register_duplicate_email_raises_409() -> None:
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail == "email already registered"
     assert session.committed is False
+
+
+async def test_register_succeeds_if_verification_email_enqueue_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uid = uuid4()
+    row = {
+        "id": uid,
+        "email": "a@b.com",
+        "full_name": "A",
+        "is_active": True,
+        "is_superuser": False,
+        "email_verified_at": None,
+    }
+    session = _Session(row=row)
+
+    async def _fail_enqueue(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("smtp queue limit")
+
+    monkeypatch.setattr(auth_endpoints, "_issue_email_verification", _fail_enqueue)
+
+    out = await register(_payload(), session)  # type: ignore[arg-type]
+
+    assert out.id == uid
+    assert out.email == "a@b.com"
+    assert session.committed is True

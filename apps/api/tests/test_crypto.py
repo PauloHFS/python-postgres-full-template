@@ -61,3 +61,40 @@ def test_totp_decrypt_supports_legacy_fernet_secrets() -> None:
 
     assert totp.decrypt_secret(legacy_token) == secret
     assert totp.decrypt_secret(hkdf_token) == secret
+
+
+def test_secret_key_rotation_decrypts_previous_payloads_and_blind_indexes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_key = "old-secret-key-at-least-32-bytes-long"
+    new_key = "new-secret-key-at-least-32-bytes-long"
+
+    monkeypatch.setattr(crypto.settings, "secret_key", old_key)
+    monkeypatch.setattr(crypto.settings, "secret_key_previous", None)
+
+    pii_token = crypto.encrypt_pii("123.456.789-00", aad="user-1:cpf")
+    fernet_token = crypto.fernet_for("test-purpose").encrypt(b"hello-rotation")
+    totp_secret = totp.generate_secret()
+    totp_token = totp.encrypt_secret(totp_secret)
+    old_bi = crypto.blind_index("alice@example.com")
+
+    monkeypatch.setattr(crypto.settings, "secret_key", new_key)
+    monkeypatch.setattr(crypto.settings, "secret_key_previous", old_key)
+
+    assert crypto.decrypt_pii(pii_token, aad="user-1:cpf") == "123.456.789-00"
+    assert crypto.is_pii_encrypted_with_current_key(pii_token, aad="user-1:cpf") is False
+    assert crypto.fernet_for("test-purpose").decrypt(fernet_token) == b"hello-rotation"
+    assert totp.decrypt_secret(totp_token) == totp_secret
+
+    rotated_pii = crypto.encrypt_pii("123.456.789-00", aad="user-1:cpf")
+    assert crypto.is_pii_encrypted_with_current_key(rotated_pii, aad="user-1:cpf") is True
+
+    candidates = crypto.blind_index_candidates("alice@example.com")
+    assert len(candidates) == 2
+    assert candidates[0] == crypto.blind_index("alice@example.com")
+    assert candidates[1] == old_bi
+
+    # Sem secret_key_previous, decifragem com chave trocada falha
+    monkeypatch.setattr(crypto.settings, "secret_key_previous", None)
+    with pytest.raises(ValueError):
+        crypto.decrypt_pii(pii_token, aad="user-1:cpf")

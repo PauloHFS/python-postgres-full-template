@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, EmailStr, Field
 
 from app.api.deps import DB, CurrentActor, CurrentSession, verify_step_up
-from app.api.schemas import UserDataExportOut, UserOut, UserUpdateIn
+from app.api.schemas import PageOut, UserDataExportOut, UserOut, UserUpdateIn
 from app.core.ratelimit import rate_limit
 from app.core.security import clear_session_cookie
 from app.services import outbound_email
@@ -31,14 +31,14 @@ class EnqueueEmailOut(BaseModel):
     status: str
 
 
-@router.get("", response_model=list[UserOut])
+@router.get("", response_model=PageOut[UserOut])
 async def list_users(
     actor: CurrentActor,
     session: DB,
     # Teto de 100 evita varredura/payload descontrolado num endpoint autenticado.
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-) -> list[UserOut]:
+) -> PageOut[UserOut]:
     return await users_service.list_users(session, actor, limit=limit, offset=offset)
 
 
@@ -78,7 +78,7 @@ async def delete_user(
     response: Response,
 ) -> None:
     if actor.id == user_id:
-        await verify_step_up(ctx)
+        await verify_step_up(ctx, session=session)
     await users_service.delete_user(session, actor, user_id)
     if actor.id == user_id:
         clear_session_cookie(response)

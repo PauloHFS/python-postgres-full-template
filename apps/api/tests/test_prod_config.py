@@ -159,3 +159,63 @@ def test_procrastinate_dsn_applies_db_sslmode() -> None:
     settings = Settings(app_env="local", db_sslmode="require")
     params = conninfo_to_dict(settings.database_url_procrastinate)
     assert params["sslmode"] == "require"
+
+
+def test_prod_validates_secret_key_previous() -> None:
+    with pytest.raises(ValidationError, match="SECRET_KEY_PREVIOUS"):
+        _prod(secret_key_previous=_DEFAULT_SECRET)
+
+    with pytest.raises(ValidationError, match="SECRET_KEY_PREVIOUS"):
+        _prod(secret_key_previous="too-short")
+
+    # Empty string normalizes to None
+    assert _prod(secret_key_previous="").secret_key_previous is None
+    assert _prod(secret_key_previous="p" * 32).secret_key_previous == "p" * 32
+
+
+def test_pool_recycle_and_statement_cache_size_for_poolers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DB_POOL_RECYCLE", raising=False)
+    monkeypatch.delenv("DATABASE_URL_POOLER", raising=False)
+    direct = Settings(app_env="local", database_url_pooler=None, db_pool_recycle=None)
+    assert direct.effective_db_pool_recycle == -1
+
+    pooled = Settings(
+        app_env="local",
+        database_url_pooler="postgresql+asyncpg://u:p@pooler:6432/app",
+        db_pool_recycle=None,
+    )
+    assert pooled.effective_db_pool_recycle == 300
+
+    override = Settings(
+        app_env="local",
+        database_url_pooler="postgresql+asyncpg://u:p@pooler:6432/app",
+        db_pool_recycle=120,
+    )
+    assert override.effective_db_pool_recycle == 120
+
+    clean_dsn, connect_args = split_asyncpg_dsn_and_ssl(
+        "postgresql+asyncpg://u:p@pooler:6432/app?sslmode=require&statement_cache_size=0",
+        None,
+    )
+    assert "statement_cache_size" not in clean_dsn
+    assert connect_args == {
+        "ssl": "require",
+        "statement_cache_size": 0,
+        "prepared_statement_cache_size": 0,
+    }
+
+    _, default_ca = split_asyncpg_dsn_and_ssl(
+        "postgresql+asyncpg://u:p@pooler:6432/app",
+        None,
+        default_statement_cache_size=0,
+    )
+    assert default_ca == {
+        "statement_cache_size": 0,
+        "prepared_statement_cache_size": 0,
+    }
+
+    with pytest.raises(ValueError, match="statement_cache_size"):
+        split_asyncpg_dsn_and_ssl(
+            "postgresql+asyncpg://u:p@pooler:6432/app?statement_cache_size=-1",
+            None,
+        )

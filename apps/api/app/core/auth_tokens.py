@@ -10,16 +10,18 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from uuid import UUID
 
 from sqlalchemy import text
 
 from app.db.session import SessionLocal
 
 PUT_SQL = """
-    INSERT INTO auth_tokens (key, kind, secret_hash, payload, attempts, expires_at)
-    VALUES (:key, :kind, :secret_hash, CAST(:payload AS jsonb), 0, :expires_at)
+    INSERT INTO auth_tokens (key, kind, user_id, secret_hash, payload, attempts, expires_at)
+    VALUES (:key, :kind, :user_id, :secret_hash, CAST(:payload AS jsonb), 0, :expires_at)
     ON CONFLICT (key) DO UPDATE
        SET kind        = EXCLUDED.kind,
+           user_id     = EXCLUDED.user_id,
            secret_hash = EXCLUDED.secret_hash,
            payload     = EXCLUDED.payload,
            attempts    = 0,
@@ -32,6 +34,14 @@ POP_SQL = """
        AND kind = :kind
        AND expires_at > :now
     RETURNING payload
+"""
+
+PEEK_SQL = """
+    SELECT payload
+      FROM auth_tokens
+     WHERE key = :key
+       AND kind = :kind
+       AND expires_at > :now
 """
 
 POP_IF_SECRET_MATCH_SQL = """
@@ -62,6 +72,17 @@ def _decode_payload(raw: Any) -> dict[str, Any]:
     return cast(dict[str, Any], raw)
 
 
+def _coerce_uuid(raw: Any) -> UUID | None:
+    if isinstance(raw, UUID):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            return UUID(raw)
+        except ValueError:
+            return None
+    return None
+
+
 async def put(
     key: str,
     kind: str,
@@ -69,14 +90,17 @@ async def put(
     *,
     ttl_s: int,
     secret_hash: str | None = None,
+    user_id: UUID | str | None = None,
 ) -> None:
     expires_at = datetime.now(UTC) + timedelta(seconds=ttl_s)
+    resolved_uid = _coerce_uuid(user_id) or _coerce_uuid(payload.get("user_id"))
     async with SessionLocal() as session, session.begin():
         await session.execute(
             text(PUT_SQL),
             {
                 "key": key,
                 "kind": kind,
+                "user_id": resolved_uid,
                 "secret_hash": secret_hash,
                 "payload": json.dumps(payload),
                 "expires_at": expires_at,
@@ -100,6 +124,30 @@ async def pop(key: str, kind: str) -> dict[str, Any] | None:
     if not row:
         return None
     return _decode_payload(row["payload"])
+
+
+async def peek(key: str, kind: str) -> dict[str, Any] | None:
+    """Lê um token não expirado sem consumi-lo."""
+    async with SessionLocal() as session:
+        row = (
+            (
+                await session.execute(
+                    text(PEEK_SQL),
+                    {"key": key, "kind": kind, "now": datetime.now(UTC)},
+                )
+            )
+            .mappings()
+            .first()
+        )
+    if not row:
+        return None
+    return _decode_payload(row["payload"])
+
+
+async def delete(key: str, kind: str) -> None:
+    """Remove explicitamente um token de `auth_tokens`."""
+    async with SessionLocal() as session, session.begin():
+        await session.execute(text(DELETE_SQL), {"key": key, "kind": kind})
 
 
 async def pop_if_secret_match(

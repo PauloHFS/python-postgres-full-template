@@ -18,23 +18,34 @@ import string
 from typing import Any
 
 import pyotp
-from cryptography.fernet import Fernet, MultiFernet
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 from app.core import auth_tokens
 from app.core.config import settings
-from app.core.crypto import fernet_for
+from app.core.crypto import derive_key
 
 _SECRET_BYTES = 20  # 160 bits, padrão RFC 6238
 _RECOVERY_CODE_COUNT = 10
 
 
-def _legacy_fernet() -> Fernet:
-    digest = hashlib.sha256(settings.secret_key.encode()).digest()
+def _hkdf_fernet(secret: str | None = None) -> Fernet:
+    return Fernet(base64.urlsafe_b64encode(derive_key("totp", length=32, secret=secret)))
+
+
+def _legacy_fernet(secret: str | None = None) -> Fernet:
+    master = settings.secret_key if secret is None else secret
+    digest = hashlib.sha256(master.encode()).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
 
 
 def _fernet() -> MultiFernet:
-    return MultiFernet([fernet_for("totp"), _legacy_fernet()])
+    fernets: list[Fernet] = [_hkdf_fernet()]
+    if settings.secret_key_previous:
+        fernets.append(_hkdf_fernet(settings.secret_key_previous))
+    fernets.append(_legacy_fernet())
+    if settings.secret_key_previous:
+        fernets.append(_legacy_fernet(settings.secret_key_previous))
+    return MultiFernet(fernets)
 
 
 def generate_secret() -> str:
@@ -50,6 +61,20 @@ def encrypt_secret(plain: str) -> bytes:
 
 def decrypt_secret(token: bytes) -> str:
     return _fernet().decrypt(token).decode("ascii")
+
+
+def is_encrypted_with_current_key(token: bytes) -> bool:
+    """True se o token já estiver cifrado com a chave HKDF atual."""
+    try:
+        _hkdf_fernet().decrypt(token)
+        return True
+    except InvalidToken:
+        return False
+
+
+def rotate_secret(token: bytes) -> bytes:
+    """Re-cifra o segredo TOTP (de chave anterior ou legada) para a chave HKDF atual."""
+    return _fernet().rotate(token)
 
 
 def provisioning_uri(secret: str, account: str) -> str:
@@ -90,6 +115,12 @@ def hash_recovery_code(code: str) -> str:
 _PENDING_TTL_S = 300  # 5 min para completar o 2FA
 
 
+def _pending_key(token: str) -> str:
+    """Hasheia o pending token antes de gravar/buscar na chave de `auth_tokens`."""
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return f"2fa:pending:{digest}"
+
+
 async def store_pending(
     user_id: str, *, ip: str | None, ua: str | None, challenge: str | None = None
 ) -> str:
@@ -98,7 +129,7 @@ async def store_pending(
     if challenge is not None:
         payload["challenge"] = challenge
     await auth_tokens.put(
-        f"2fa:pending:{token}",
+        _pending_key(token),
         "2fa_pending",
         payload,
         ttl_s=_PENDING_TTL_S,
@@ -107,4 +138,39 @@ async def store_pending(
 
 
 async def consume_pending(token: str) -> dict[str, Any] | None:
-    return await auth_tokens.pop(f"2fa:pending:{token}", "2fa_pending")
+    return await auth_tokens.pop(_pending_key(token), "2fa_pending")
+
+
+# --- 2FA setup pendente (evita sobrescrever segredo ativo antes de /confirm) ---
+_TOTP_SETUP_TTL_S = 900  # 15 min para confirmar QR code
+
+
+def _setup_key(user_id: str) -> str:
+    return f"totp_setup:{user_id}"
+
+
+async def store_setup_secret(user_id: str, encrypted_secret: bytes) -> None:
+    """Persiste segredo TOTP cifrado em `auth_tokens` até `/totp/confirm`."""
+    await auth_tokens.put(
+        _setup_key(user_id),
+        "totp_setup",
+        {"secret_enc_b64": base64.b64encode(encrypted_secret).decode("ascii")},
+        ttl_s=_TOTP_SETUP_TTL_S,
+        user_id=user_id,
+    )
+
+
+async def get_setup_secret(user_id: str) -> bytes | None:
+    """Recupera segredo TOTP pendente (sem consumi-lo, permitindo corrigir erro de digitação)."""
+    data = await auth_tokens.peek(_setup_key(user_id), "totp_setup")
+    if not isinstance(data, dict):
+        return None
+    raw_b64 = data.get("secret_enc_b64")
+    if not isinstance(raw_b64, str) or not raw_b64:
+        return None
+    return base64.b64decode(raw_b64.encode("ascii"))
+
+
+async def delete_setup_secret(user_id: str) -> None:
+    """Remove segredo TOTP pendente após confirmação."""
+    await auth_tokens.delete(_setup_key(user_id), "totp_setup")

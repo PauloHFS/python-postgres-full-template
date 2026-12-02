@@ -7,7 +7,7 @@ from typing import Any, cast
 from app.core.audit import sanitize_audit_metadata
 from app.core.logging import redact_pii
 from app.core.observability import scrub_sentry_event
-from app.core.retention import CLEANUP_QUERIES
+from app.core.retention import CLEANUP_QUERIES, run_retention_cleanup
 from app.jobs.app import app as jobs_app
 from app.jobs.app import sanitize_dead_letter_kwargs
 from app.jobs.tasks import retention as retention_tasks
@@ -84,6 +84,7 @@ def test_retention_queries_cover_all_ephemeral_tables_and_periodic_task_is_regis
         "sessions",
         "auth_tokens",
         "procrastinate_jobs",
+        "stored_files_stale_pending",
     }.issubset(labels)
     assert retention_tasks.cleanup_expired_records.name == "retention.cleanup"
     assert "app.jobs.tasks.retention" in jobs_app.import_paths
@@ -92,3 +93,45 @@ def test_retention_queries_cover_all_ephemeral_tables_and_periodic_task_is_regis
         getattr(jobs_app.periodic_registry, "periodic_tasks"),  # noqa: B009
     )
     assert ("retention.cleanup", "") in periodic_tasks
+    for _label, sql in CLEANUP_QUERIES:
+        assert "ctid IN" in sql
+        assert "LIMIT :batch_size" in sql
+
+
+async def test_retention_cleanup_batches_and_isolates_table_failures() -> None:
+    class _FakeCursor:
+        def __init__(self, rowcount: int) -> None:
+            self.rowcount = rowcount
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.commits = 0
+            self.rollbacks = 0
+            self.calls: dict[str, int] = {}
+
+        async def execute(self, stmt: Any, params: dict[str, Any]) -> _FakeCursor:
+            assert params == {"batch_size": 10}
+            sql = str(stmt)
+            if "DELETE FROM kv_cache" in sql:
+                n = self.calls.get("kv_cache", 0) + 1
+                self.calls["kv_cache"] = n
+                return _FakeCursor(10 if n == 1 else 3)
+            if "DELETE FROM rate_limits" in sql:
+                raise RuntimeError("lock timeout simulado")
+            return _FakeCursor(0)
+
+        async def commit(self) -> None:
+            self.commits += 1
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+
+    fake = _FakeSession()
+    removed = await run_retention_cleanup(fake, batch_size=10, max_batches=5)  # type: ignore[arg-type]
+
+    assert removed["kv_cache"] == 13
+    assert removed["rate_limits"] == 0
+    assert removed["sessions"] == 0
+    assert fake.rollbacks == 1
+    # kv_cache (2 batches) + 1 batch por tabela restante (exceto rate_limits que falhou)
+    assert fake.commits == 2 + (len(removed) - 2)

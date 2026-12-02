@@ -127,6 +127,16 @@ class CsrfOriginMiddleware:
             return
 
         headers = Headers(scope=scope)
+        # Webhooks externos (server-to-server) e requisições M2M/mobile autenticadas
+        # exclusivamente via Bearer (sem cookie de sessão) não sofrem CSRF de navegador.
+        auth_header = headers.get("authorization", "")
+        is_stateless = path.startswith("/api/v1/webhooks/") or auth_header.lower().startswith(
+            "bearer "
+        )
+        if is_stateless and not headers.get("cookie"):
+            await self.app(scope, receive, send)
+            return
+
         allowed = _allowed_csrf_origins(scope, headers)
 
         origin = headers.get("origin")

@@ -146,6 +146,11 @@ def _join(parts: list[str], sep: str, *, empty: str) -> str:
     return "(" + sep.join(parts) + ")"
 
 
+def _filter_used_params(clause: str, params: Mapping[str, Scalar]) -> dict[str, Scalar]:
+    """Filtra apenas bind params efetivamente referenciados na cláusula SQL."""
+    return {k: v for k, v in params.items() if re.search(rf":{re.escape(k)}\b", clause) is not None}
+
+
 def to_sql(
     actor: Actor,
     action: Action,
@@ -167,5 +172,5 @@ def to_sql(
         if fragment != _FALSE:
             fragments.append(fragment)
     clause = _join(fragments, " OR ", empty=_FALSE)
-    used = {k: v for k, v in compiler.params.items() if f":{k} " in f"{clause} "}
+    used = _filter_used_params(clause, compiler.params)
     return SqlFilter(clause, used)
