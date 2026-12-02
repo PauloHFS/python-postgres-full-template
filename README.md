@@ -15,6 +15,12 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 - **LGPD por design** (PII Vault `users` × `user_pii`, `erasure_logs`, `audit_logs` append-only, exportação Art. 18 e HKDF/AES-GCM)
 - **E2E** com Playwright (smoke + jornada crítica)
 - **CI + entrega** (backend lint/type/test, frontend lint/type/build, SAST, auditorias, E2E mock, SBOM/assinatura no deploy)
+- **API Keys + Object Storage** opacas por organização (`<slug>_sk_...`) + uploads diretos S3/R2 via Presigned URLs (SigV4 puro, sem `boto3`)
+- **Paginação padronizada & UI Kit** (`PageOut[T]`, `execute_scoped_page`, componentes Radix UI + `sonner` + `lucide-react`)
+- **Tempo real (SSE) + i18n** via PostgreSQL `LISTEN/NOTIFY` (`GET /api/v1/events/stream`) e `i18next` (`pt-BR`/`en`) tipado
+- **Login social / OIDC (opt-in)** com Google, GitHub ou OIDC genérico via PKCE + JWKS nativo (`user_identities`)
+- **Billing B2B & Webhooks idempotentes** por organização com **Asaas API v3** (`BillingProvider` extensível, `webhook_events`, `org_subscriptions`, quotas e `Resource.BILLING`)
+- **Bootstrap de clone** via `just init-project` (`scripts/init-template.sh`) e guardrails **SAST** em `semgrep.yml`
 - **Banco único** PostgreSQL 18 (`postgres:18-alpine`): `citext` é a única extensão exigida pelo schema (criada pela migration); as contrib (`pg_trgm`, `unaccent`, `ltree`, `btree_gist`, `pgcrypto`) vêm na imagem oficial, e extras como PostGIS/pgvector são **opt-in por projeto** (provider ou imagem própria)
 - **Backup** automatizado para Cloudflare R2 (via `rclone`), com dump `0600`, cifra opcional e retenção local
 
@@ -29,22 +35,28 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 ├── apps/
 │   ├── api/                  FastAPI + worker (Procrastinate) + migrations + CLI
 │   │   ├── app/              código
-│   │   │   ├── api/          endpoints v1 + deps + schemas
-│   │   │   ├── core/         config, logging, security, cache, email, ratelimit,
-│   │   │   │                 observability, totp, webauthn, middleware
-│   │   │   ├── db/           SQLAlchemy (base, session, models)
+│   │   │   ├── api/          endpoints v1 (auth, oauth, users, orgs, billing, webhooks,
+│   │   │   │                 files, api_keys, events, health, permissions) + deps + schemas
+│   │   │   ├── billing/      planos, entitlements/quotas e BillingProvider (Asaas v3)
+│   │   │   ├── core/         config, logging, security, cache, email, ratelimit, oauth,
+│   │   │   │                 realtime (SSE), retention, storage, observability, totp,
+│   │   │   │                 webauthn, middleware
+│   │   │   ├── db/           SQLAlchemy (base, session, pagination, models)
 │   │   │   ├── jobs/         app.py (Procrastinate) + runner.py (entrypoint) + tasks/
-│   │   │   ├── cli.py        dump-openapi, seed, create-user, enqueue-job,
+│   │   │   ├── permissions/  motor ABAC (types, rules, sql __SCOPE__, conformance)
+│   │   │   ├── services/     casos de uso e regras de domínio
+│   │   │   ├── cli.py        dump-openapi, seed, create-user, enqueue-job, cleanup,
 │   │   │   │                 dead-letters (list/retry/discard), db-status
 │   │   │   └── main.py       FastAPI app
 │   │   ├── migrations/       alembic (1 arquivo: 0001_initial_schema.py)
-│   │   └── tests/            pytest (210 testes)
+│   │   └── tests/            pytest (unidade, propriedades Hypothesis e integração PG 18)
 │   └── web/                  React SPA (Vite)
 │       ├── e2e/              Playwright specs
 │       ├── src/
-│       │   ├── api/          client.ts, endpoints.ts, types.ts, schema.d.ts
-│       │   ├── lib/          auth provider
-│       │   ├── pages/        Login, Dashboard, Security, NotFound
+│       │   ├── api/          client.ts, endpoints.ts, queries.ts, types.ts, schema.d.ts
+│       │   ├── components/   ui/ (Radix, sonner, DataTable, Pagination), auth/, orgs/, security/
+│       │   ├── lib/          auth, permissions, realtime SSE, i18n (pt-BR/en), errors
+│       │   ├── pages/        Login, Dashboard, Organization, Security, NotFound, ...
 │       │   └── App.tsx, main.tsx, index.css
 │       └── dist/             (gerado em build; servido pelo FastAPI)
 ├── scripts/
@@ -188,8 +200,12 @@ Siga este passo a passo cronológico para subir um novo projeto em qualquer prov
 
 ### Fase 1: Setup do Repositório Local
 - [ ] **1. Clonar ou criar o repo a partir do template** na sua máquina.
-- [ ] **2. Configurar a identidade do produto** seguindo [Como Renomear o Projeto](#como-renomear-o-projeto-novo-app-a-partir-deste-template) (centralizado em `Settings`).
-- [ ] **2b. Apagar o bloco `TEMPLATE-ONLY` do `AGENTS.md`** (seção "6. Modo template"): ele só vale para quem mantém o template e, se ficar, faz o agente tratar a baseline de migration como editável.
+- [ ] **2. Rodar o bootstrap automatizado** (`just init-project --name "Meu SaaS" --slug meu_saas --yes` ou interativo com `just init-project`). Ele renomeia pacotes/Compose/HTML, gera `.env` com `SECRET_KEY` e `POSTGRES_PASSWORD` fortes, remove o bloco `TEMPLATE-ONLY` do `AGENTS.md` e sincroniza lockfiles/tipos. Depois disso, **congele `0001_initial_schema.py`** como migration já aplicada e evolua o schema apenas com novas revisions (`just api-revision`).
+- [ ] **2b. Checklist de limpeza complementar ao clonar para projeto de cliente**:
+  - Conferir `.env` / `.env.example`: `REQUIRE_EMAIL_VERIFICATION=true` (se o produto exigir confirmação prévia), `APP_NAME`, `APP_SLUG`, `EMAIL_FROM`, `WEB_ORIGIN` e `FORWARDED_ALLOW_IPS`.
+  - Conferir `apps/api/pyproject.toml`, `apps/web/package.json`, `apps/web/index.html` e `docker-compose.yml` (`name:`).
+  - Definir se o cliente usará Object Storage (`S3_*` para Cloudflare R2 / AWS S3) e API Keys (`Resource.API_KEY`).
+  - Antes do primeiro release em produção, rodar `just docker-pin-digests` (em máquina com Docker/rede) para fixar os `@sha256:...` das imagens base.
 - [ ] **3. Validar localmente**:
   - `cp .env.example .env` e preencher segredos.
   - `just up` (sobe containers locais com Postgres para dev).
@@ -276,10 +292,11 @@ A identidade em runtime é centralizada em **`Settings`** (`apps/api/app/core/co
 
 ---
 
-## Roadmap honesto
+## Roadmap honesto (o que fica a cargo de cada produto)
 
-Tudo o que era **infraestrutura de template** está implementado (multi-tenancy base com organizações/membros, verificação de e-mail, step-up auth, gestão de sessões ativas, suíte real em Postgres 18 e TanStack Query + Vitest no front). O que fica por conta de cada produto:
+Tudo o que é **infraestrutura de template** está implementado: multi-tenancy com organizações/membros e ABAC com escopo SQL (`__SCOPE__`), verificação de e-mail, step-up auth, OAuth 2.0/OIDC opt-in com PKCE (`Google`, `GitHub`, OIDC genérico), gestão de sessões ativas, **API Keys opacas Bearer por organização**, **upload direto para S3/Cloudflare R2 via Presigned URLs**, paginação `PageOut[T]`, SSE via PostgreSQL `LISTEN/NOTIFY`, i18n `pt-BR`/`en`, **Billing por organização (Asaas API v3) + webhooks idempotentes + quotas/entitlements**, bootstrap (`just init-project`), guardrails Semgrep, suíte real em Postgres 18 e TanStack Query + Vitest no front. O que continua intencionalmente fora do template e deve ser orçado por projeto:
 
-- Política de exigência de 2FA (opt-in vs. obrigatória por organização) e `REQUIRE_EMAIL_VERIFICATION=true`
-- OAuth/SSO / OIDC (Google, GitHub, Microsoft)
-- Multi-region (AD-010) e troca de sessão em cookie por JWT apenas se surgir cliente separado de API
+- **Política de produto**: exigência de 2FA (opt-in vs. obrigatória por organização) e `REQUIRE_EMAIL_VERIFICATION=true`.
+- **Provedores de pagamento adicionais / SAML corporativo**: plugins extras atrás do `BillingProvider` (ex.: AbacatePay ou Efí dedicados para PIX em setup híbrido) ou SAML 2.0 empresarial.
+- **Multi-region ativo** (AD-010) e troca de sessão em cookie por JWT apenas se surgir exigência estrita de stateless auth sem lookup no Postgres.
+- **Domínio específico do cliente** (entidades de negócio, webhooks de saída específicos do produto, notificações push).

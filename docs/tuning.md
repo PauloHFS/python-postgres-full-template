@@ -146,7 +146,9 @@ Só a **API** usa o pooler, via DSN separada (`DATABASE_URL_POOLER`). Sem essa e
 | **Sem** pgbouncer | 10 | 20 | Default do template (`db_pool_size=10`, `db_max_overflow=20`). |
 | `db_pool_timeout` | 30 s | — | Tempo esperando conexão livre antes de erro. |
 | `pool_pre_ping` | `True` (fixo) | — | Descarta conexão morta antes de usar; já ligado no engine. |
-| `pool_recycle` | — | — | Defina (ex.: 300 s, regra prática) quando há pgbouncer na frente: reiniciar o pooler invalida as conexões do app. |
+| `DB_POOL_RECYCLE` | `300` (com pooler) / `-1` (direto) | — | Default automático de 300 s quando `DATABASE_URL_POOLER` está definido; evita conexões obsoletas ao reiniciar o pooler. |
+| `DB_STATEMENT_CACHE_SIZE` | `None` (default driver) | `0` em Supavisor/RDS Proxy | Desabilita cache de prepared statements no `asyncpg` e no SQLAlchemy em poolers sem suporte em transaction mode (ou use `?statement_cache_size=0` no DSN). |
+| `WORKER_CONCURRENCY` | `4` (1–64) | — | Quantidade de tasks concorrentes no worker Procrastinate. |
 
 **bcrypt custa CPU de propósito**: cost **12** leva **~100–160 ms por hash** e roda fora do event loop via `asyncio.to_thread` (não trava outras requests concorrentes); em ~3 vCPU são **~12 hashes/s** no total. O rate limit de login (**IP 5/60 s + conta 10/300 s**) mantém o login normal longe desse teto — só uma rajada de **credential stuffing** aperta a CPU. Não baixe o cost para “ganhar performance”: o rate limit é a proteção, e abaixo de 12 o custo de quebrar hash offline cai junto.
 
@@ -246,6 +248,14 @@ RELOAD;          -- recarrega a config
 ### Postgres no mesmo host
 
 Simples e rápido (sem RTT), mas o banco é o gargalo e divide a RAM com a app; o backup de volume exige **parar o Postgres**. É o ponto de partida do template, não o destino final.
+
+### Limites práticos de throughput do modelo Postgres-only
+
+A filosofia Postgres-only (AD-001) atende com folga SaaS B2B, backoffice e produtos em crescimento até centenas de requisições/s e dezenas de jobs/s sem adicionar Redis ou broker dedicado. Fica explícito quando sair dela:
+
+- **Filas (`procrastinate_jobs`)**: acima de ~500–1.000 jobs/s sustentados (ou rajadas com milhões de tarefas efêmeras por hora), o overhead de `INSERT`/`UPDATE`/`DELETE` + `VACUUM` + `LISTEN/NOTIFY` começa a competir por IOPS/WAL com as queries transacionais do produto. Nesse ponto, extraia filas de alto volume para Redis/SQS/RabbitMQ/NATS mantendo transações de negócio no Postgres.
+- **Rate limit / contadores quentes (`rate_limits`)**: o upsert por requisição em `rate_limits` atende tráfego moderado; sob ataque DDoS volumétrico ou milhares de req/s no mesmo endpoint, mova o throttle de borda para Cloudflare/Nginx/API Gateway ou Redis em memória antes da API.
+- **Pub/Sub e WebSockets multi-instância**: `LISTEN/NOTIFY` tem limite de payload (~8 KB) e acoplamento de conexão persistente; para fan-out em tempo real entre muitas réplicas de API, adicione Redis Pub/Sub ou NATS.
 
 ---
 

@@ -104,9 +104,15 @@ await defer_job(
 ```
 
 As tabelas e o cleanup unificado (`retention.cleanup` no Procrastinate + `cli cleanup`) cobrem: `job_rate_limits` expira em
-1 dia; `dead_letters` resolvidas/descartadas expiram em 90 dias e `pending` antigas em 30 dias; `procrastinate_jobs` finalizados em 7 dias. Opere a DLQ por
+1 dia; `dead_letters` resolvidas/descartadas expiram em 90 dias e `pending` antigas em 30 dias; `procrastinate_jobs` finalizados em 7 dias; `stored_files` em estado `pending` (uploads abandonados) em 1 dia. Toda purga em `app/core/retention.py` roda em **batches limitados por `ctid`** (`DEFAULT_BATCH_SIZE = 5000`) com transações curtas e isolamento por tabela (falha em uma tabela não aborta as demais). `auth_tokens` possui coluna indexada `user_id` (`ix_auth_tokens_user_id`) para permitir limpeza direta no fluxo de esquecimento LGPD sem sequential scan em JSONB. Opere a DLQ por
 CLI: `python -m app.cli list-dead-letters`, `retry-dead-letter <id>` e
 `discard-dead-letter <id>`.
+
+### Crescimento e particionamento de `audit_logs`
+
+- `audit_logs` é `BIGSERIAL` append-only sem remoção automática na task diária. Para clientes com alto volume de auditoria:
+  - **Expurgo opt-in em batches**: defina `AUDIT_LOGS_RETENTION_DAYS` (mínimo `30`) e execute `python -m app.cli prune-audit-logs [--days N] [--dry-run]` periodicamente após confirmar os requisitos fiscais/LGPD do contrato.
+  - **Particionamento mensal (RANGE por `created_at`)**: em sistemas com >10M linhas/mês, converta `audit_logs` em tabela particionada por mês (`PARTITION BY RANGE (created_at)`) antes do crescimento inicial para permitir `DROP TABLE` / `DETACH PARTITION` O(1) de meses antigos para storage frio.
 
 Adicione o módulo em `app/jobs/tasks/`; o worker descobre automaticamente todos os módulos do pacote (`app.jobs.tasks.*`) sem editar `app.py`.
 

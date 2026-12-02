@@ -7,9 +7,9 @@ Guia de autenticação do monorepo: sessão opaca com bcrypt, 2FA opcional (TOTP
 A tabela `users` tem colunas `totp_enabled`/`totp_secret_enc`. O usuário liga quando quiser.
 
 **TOTP (Google Authenticator, 1Password, etc.):**
-1. UI chama `/auth/2fa/totp/setup` → recebe `{secret, otpauth_uri}` (mostra QR)
-2. UI chama `/auth/2fa/totp/confirm` com o primeiro código → TOTP ativo, recebe 10 recovery codes (mostrar 1x só)
-3. Próximo login: senha OK → UI mostra campo de código → `/auth/2fa/verify` → cookie setado
+1. UI chama `/auth/2fa/totp/setup` → gera segredo temporário em `auth_tokens` (`kind="totp_setup"`, TTL 15 min) sem sobrescrever o segredo ativo em `user_pii`, devolvendo `{secret, otpauth_uri}` (se já ativo, exige step-up auth)
+2. UI chama `/auth/2fa/totp/confirm` com o primeiro código → promove o segredo para `user_pii`, ativa TOTP, substitui recovery codes antigos por 10 novos (mostrar 1x só)
+3. Próximo login: senha OK → UI mostra campo de código → `/auth/2fa/verify` (pending token com chave SHA-256 em `auth_tokens`) → cookie setado
 4. Gestão em `/security`: `/auth/2fa/status` informa estado atual e códigos restantes; `/auth/2fa/totp/recovery-codes/regenerate` gera 10 novos códigos e `/auth/2fa/totp/disable` desativa o TOTP.
 
 **Passkey (Touch ID, Face ID, chave de segurança):**
@@ -28,12 +28,14 @@ Recovery codes são aceitos no lugar do TOTP (caso o usuário perca o app).
 - Sessão: **token opaco** em cookie `HttpOnly`, `SameSite=Lax`, `Secure` e prefixo `__Host-` em prod (`USE_HOST_COOKIE_PREFIX=true`), além de proteção CSRF por verificação de `Origin` / `Sec-Fetch-Site` / `Referer` (`CsrfOriginMiddleware`).
 - O cookie armazena o token cru; o banco guarda `sha256(token)` em `sessions.token_hash` (índice unique) junto de `reauth_at` (step-up auth) e `active_org_id` (contexto multi-tenant).
 - Logout = `DELETE FROM sessions WHERE token_hash = …` → revogação instantânea. Gestão completa em `/api/v1/auth/sessions` (listar, revogar sessão específica, encerrar outras sessões).
-- Verificação de e-mail: `users.email_verified_at` + token durável na tabela `auth_tokens` + `/auth/email/verify` e `/auth/email/resend-verification` (exigência no login configurável via `REQUIRE_EMAIL_VERIFICATION`).
+- Verificação de e-mail: `users.email_verified_at` + token durável na tabela `auth_tokens` + `/auth/email/verify` e `/auth/email/resend-verification` (exigência no login configurável via `REQUIRE_EMAIL_VERIFICATION`). Validar posse do e-mail via `/auth/otp/email/verify` também marca `email_verified_at`.
+- Rotação de chave: `SECRET_KEY_PREVIOUS` mantém leitura transitória de PII cifrado, TOTP (`MultiFernet`) e `blind_index_candidates` durante a troca de `SECRET_KEY`.
 - Step-up authentication: operações sensíveis (desativar TOTP, regenerar recovery codes, reconfigurar TOTP ativo, remover passkey) exigem `POST /api/v1/auth/reauth` recente ou `current_password` no payload.
 - Endpoints em `/api/v1/auth/{register,login,logout,me,reauth}` e gestão de senha em `/api/v1/auth/password/{change,forgot,reset}` (com envio de link de recuperação via fila `email.send` e revogação de sessões ao redefinir/alterar senha).
 - `/auth/login` responde no mesmo tempo para e-mail inexistente e senha errada (verificação contra um hash dummy via `asyncio.to_thread` para não travar o event loop) e emite log de auditoria com um fingerprint do e-mail — nunca o endereço cru.
-- **Autorização (ABAC):** toda regra de permissão vive em `apps/api/app/permissions/rules.py` (`Rule`, `Action`, `Resource`, `Actor` com `org_id`/`org_role`, `require`/`scope_for`). Endpoints nunca fazem checagens ad-hoc de `is_superuser`. Deny-by-default.
-- Políticas atuais: `user:list` e `email:create` exigem papel administrativo (`Role.ADMIN`); `user:delete` permite o próprio usuário ou admin; recursos multi-tenant (`organization`, `membership`) validam `org_id` e `org_role` (`owner`/`admin`/`member`) da organização ativa.
+- **Autorização (ABAC):** toda regra de permissão vive em `apps/api/app/permissions/rules.py` (`Rule`, `Action`, `Resource`, `Actor` com `org_id`/`org_role`, `authorize`, `to_sql`). Endpoints nunca fazem checagens ad-hoc de `is_superuser`. Deny-by-default.
+- Políticas atuais: `user:list` e `email:create` exigem papel administrativo (`Role.ADMIN`); `user:delete` permite o próprio usuário ou admin; recursos multi-tenant (`organization`, `membership`) validam `org_id` e hierarquia de `org_role` (`owner` gerencia tudo e exclui a org; `admin` gerencia apenas `admin`/`member` de terceiros e não pode convidar/promover `owner`), com convites assíncronos por e-mail (`/orgs/{org_id}/invites` → `/orgs/invites/accept`) sem vazar PII.
+- **Isolamento multi-tenant sem RLS:** o isolamento entre organizações é garantido pelo motor ABAC (`RESOURCE_COLUMNS` + `_SAME_ORG` + `to_sql()` com `WHERE __SCOPE__` em listagens + `authorize()` nos serviços), sem depender de Row-Level Security no PostgreSQL. Todo novo recurso de negócio multi-tenant deve seguir esse contrato.
 
 ---
 
@@ -116,3 +118,25 @@ O projeto adota o padrão de Attribute-Based Access Control (ABAC) com **Single 
    - O frontend avalia as mesmas regras usando o motor em `src/lib/permissions/engine.ts` e o hook `usePermissions()`.
    - O componente `<Can action="..." resource="...">` condiciona elementos visuais sem divergência de regra.
    - Paridade 100% garantida pela suíte de conformance compartilhada (`permissions_conformance.json`).
+
+---
+
+## API Keys (M2M e Mobile via `Authorization: Bearer`)
+
+Para clientes mobile nativos e integrações servidor-a-servidor (webhooks, CLIs, workers externos), o template oferece API Keys opacas por organização (`api_keys`):
+
+- **Criação e revogação** (requer papel `owner` ou `admin` na organização via `Resource.API_KEY`):
+  - `GET /api/v1/orgs/{org_id}/api-keys` — lista metadados (`key_prefix`, `scopes`, `last_used_at`, `expires_at`, `revoked_at`).
+  - `POST /api/v1/orgs/{org_id}/api-keys` — gera chave `<app_slug>_sk_<random>` e devolve o segredo cru **uma única vez** (`secret`); apenas o SHA-256 (`key_hash`) fica salvo no Postgres.
+  - `DELETE /api/v1/orgs/{org_id}/api-keys/{key_id}` — revogação imediata (`revoked_at`).
+- **Autenticação Bearer**:
+  - `GET /api/v1/api-keys/whoami` valida o header `Authorization: Bearer <api_key>`.
+  - Endpoints habilitados com `CurrentAuthActor` (ex.: `orgs/{org_id}/files*`) aceitam tanto sessão em cookie quanto `Authorization: Bearer <api_key>`, aplicando `require_api_key_scope(...)` e as regras ABAC da organização da chave.
+  - `CsrfOriginMiddleware` dispensa verificação de `Origin` somente quando há `Authorization: Bearer` **sem** cookie de sessão na requisição.
+
+## OAuth 2.0 / OIDC (opt-in)
+
+- Provedores suportados por configuração (`OAUTH_GOOGLE_*`, `OAUTH_GITHUB_*`, `OAUTH_OIDC_*`): quando nenhum está configurado, `GET /api/v1/config` retorna `oauth_providers: []` e os endpoints `/api/v1/auth/oauth/{provider}/start` respondem `404`.
+- **Segurança**: PKCE (`S256`), `state`/`nonce` de uso único em `auth_tokens` (`kind="oauth_state"`), cookie `HttpOnly` de bind anti-Login-CSRF (`<app_slug>_oauth_bind`) e validação de `id_token` (`RS256`/`ES256`) com JWKS cacheado em `kv_cache`.
+- **Account linking & 2FA**: vínculo automático por e-mail só ocorre quando o provedor confirma `email_verified=true`. Se o usuário vinculado tiver TOTP ou Passkey ativo, o callback redireciona para `/login?pending_2fa=...&methods=...` em vez de abrir sessão direta.
+- **Contas sem senha & anti-lockout**: `user_pii.password_hash` é nullable (`UserOut.has_password`), permitindo contas OAuth-only e definição posterior da primeira senha em `/security`. `DELETE /api/v1/auth/identities/{id}` retorna `409` se for o último método de login da conta.

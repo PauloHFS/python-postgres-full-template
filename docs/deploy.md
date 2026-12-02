@@ -77,12 +77,19 @@ SMTP_USERNAME=resend
 SMTP_PASSWORD=<api-key>
 SMTP_SSL=true
 SMTP_STARTTLS=false
+SMTP_TIMEOUT_SECONDS=15
 EMAIL_FROM="Meu App <noreply@seu-dominio.com>"
 REQUIRE_EMAIL_VERIFICATION=false
+
+# Runtime HTTP (Uvicorn)
+# Ao aumentar UVICORN_WORKERS, dimensione workers * (DB_POOL_SIZE + DB_MAX_OVERFLOW)
+# abaixo do max_connections ou aponte DATABASE_URL_POOLER para um pooler externo.
+UVICORN_WORKERS=1
+UVICORN_GRACEFUL_SHUTDOWN=25
 ```
 
 > [!WARNING]
-> **Pooler externo e TLS**: `DB_SSLMODE` é aplicado apenas ao `DATABASE_URL` direto e ao `database_url_procrastinate`, nunca ao `DATABASE_URL_POOLER`. Se o pooler gerenciado exigir TLS, inclua `?sslmode=require` no próprio `DATABASE_URL_POOLER`; se for um PgBouncer local sem TLS, não inclua.
+> **Pooler externo e TLS**: `DB_SSLMODE` é aplicado apenas ao `DATABASE_URL` direto e ao `database_url_procrastinate`, nunca ao `DATABASE_URL_POOLER`. Se o pooler gerenciado exigir TLS, inclua `?sslmode=require` no próprio `DATABASE_URL_POOLER`; se for um PgBouncer local sem TLS, não inclua. Ao usar poolers em `transaction` mode que não suportam prepared statements (ex.: Supavisor, RDS Proxy ou PgBouncer < 1.21), defina `DB_STATEMENT_CACHE_SIZE=0` (ou `?statement_cache_size=0` no DSN); `DB_POOL_RECYCLE` já assume `300` s automaticamente quando `DATABASE_URL_POOLER` está preenchido.
 
 ---
 
@@ -139,7 +146,10 @@ Em uma VPS única com Docker, o arquivo [`docker-compose.yml`](../docker-compose
 ## 6. Checklist Pós-Deploy e Entregáveis de Build
 
 - **SBOM e Assinatura**: `.github/workflows/deploy.yml` publica a imagem no GHCR em tags `v*` (ou `workflow_dispatch`) anexando SBOM SPDX (Syft) e assinatura keyless (Cosign/OIDC).
-- **Graceful Shutdown**: `api` e `worker` tratam `SIGTERM` (com `stop_grace_period: 30s` no Compose) fazendo flush dos providers OTel e aguardando o job em andamento antes de sair.
+- **Graceful Shutdown**: `api` e `worker` tratam `SIGTERM` (com `stop_grace_period: 30s` no Compose e `UVICORN_GRACEFUL_SHUTDOWN=25` no `uvicorn`) fazendo flush dos providers OTel e aguardando requests/jobs em andamento antes de sair.
+- **Pin de imagens Docker por digest**: antes de publicar uma release de cliente, execute `just docker-pin-digests` (`scripts/pin-docker-digests.sh`) em uma máquina com Docker/rede para resolver os `@sha256:...` reais de `node`, `python` e `postgres` e fixá-los no `Dockerfile` e `docker-compose.yml`.
+- **Object Storage (S3 / Cloudflare R2)**: opcional; defina `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID` e `S3_SECRET_ACCESS_KEY` (e ajuste CORS no bucket permitindo `PUT`/`GET` a partir de `WEB_ORIGIN`) para ativar uploads diretos via Presigned URLs.
+- **Rotação de `SECRET_KEY`**: defina `SECRET_KEY_PREVIOUS` com a chave antiga e `SECRET_KEY` com a nova, execute `python -m app.cli rotate-encryption-keys --dry-run` e depois `python -m app.cli rotate-encryption-keys` para re-cifrar `user_pii.totp_secret_enc` e `dead_letters.payload.replay_enc` antes de remover `SECRET_KEY_PREVIOUS`.
 - **Validação rápida**:
   - `GET /api/v1/healthz` responde `{"status":"ok","db":true}`
   - Login, registro e `/api/v1/config` retornam headers `Strict-Transport-Security`, `Content-Security-Policy` e cookie `HttpOnly; Secure` (`__Host-<slug>_session`).

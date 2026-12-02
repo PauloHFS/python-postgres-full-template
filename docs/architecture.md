@@ -31,7 +31,9 @@ project (managed provider or a custom image — see `docs/postgres.md`, "Extens�
   revocation, no JWT blocklist dance.
 - `kv_cache` is `UNLOGGED` + TTL for ephemeral cache.
 - When something genuinely needs sub-ms latency at massive scale (pub/sub, geofencing with
-  millions of writes/s) we add the right tool then, not preemptively.
+  millions of writes/s) or sustained high-throughput queues (>500–1.000 jobs/s, where WAL/VACUUM of
+  `procrastinate_jobs` and `rate_limits` competes with transactional queries — see `docs/tuning.md`),
+  we add the right tool then, not preemptively.
 
 ---
 
@@ -1524,3 +1526,137 @@ sem quebrar integridade referencial.
 - Conformidade LGPD ponta a ponta mantendo 100% da arquitetura Postgres-only (**AD-001**).
 - Toda query de autenticação/listagem de usuários ativos faz `JOIN user_pii` filtrando `u.status = 'active'`.
 - `just test-integration` e `docs/lgpd.md` passam a cobrir o ciclo completo de esquecimento, retenção legal, portabilidade e auditoria.
+
+---
+
+## AD-043 · Hardening de Go-Live (reset atômico pós-validação, retenção em batches, contratos de erro e rotação CLI)
+
+**Status**: current.
+
+**Decision**:
+- **Reset e registro resilientes**: `POST /api/v1/auth/password/reset` consulta o token com `auth_tokens.peek()`, valida `validate_nist_password` antes e só consome com `auth_tokens.pop()` quando a nova senha é válida (evitando queimar o link em erro 422); `POST /api/v1/auth/register` não falha com 500 se o enqueue do e-mail de verificação falhar após o `commit()` do usuário.
+- **Índice de `auth_tokens.user_id`**: `auth_tokens` ganha coluna `user_id` indexada (`ix_auth_tokens_user_id`), alimentada por `auth_tokens.put()` para remoção direta no fluxo de esquecimento LGPD sem varredura em JSONB.
+- **Compilador ABAC (`app/permissions/sql.py`)**: `_filter_used_params` usa boundary `\b` por regex (`:{k}\b`), evitando falso match ou perda de parâmetros fora de `CAST(:perm_N AS ...)`.
+- **Contratos de erro padronizados**: mensagens técnicas da API permanecem em inglês estável e `apps/web/src/lib/errors.ts` (`DETAIL_MESSAGES`) traduz os códigos para PT-BR na interface.
+- **Operação de produção**: `scripts/entrypoint.sh` parametriza `UVICORN_WORKERS` e `UVICORN_GRACEFUL_SHUTDOWN`; `app/core/retention.py` executa purgas em batches por `ctid` (`DEFAULT_BATCH_SIZE = 5000`) com transações curtas e isolamento por tabela; `SmtpProvider` aplica timeout configurável (`SMTP_TIMEOUT_SECONDS`, default `15.0` s); `python -m app.cli rotate-encryption-keys [--dry-run]` automatiza a re-cifragem de `totp_secret_enc` e `dead_letters.payload.replay_enc` na rotação de `SECRET_KEY`.
+- Isolamento multi-tenant continua centralizado no motor ABAC (`app/permissions`), sem RLS no Postgres.
+
+---
+
+## AD-044 · API Keys opacas Bearer por organização (M2M / Mobile)
+
+**Status**: current.
+
+**Context**: aplicações mobile nativas e integrações M2M/webhooks precisam autenticar na API sem depender de cookies same-origin ou fluxo de browser.
+
+**Decision**:
+- Tabela `api_keys` (`org_id`, `created_by`, `name`, `key_prefix`, `key_hash` UNIQUE SHA-256, `scopes` JSONB, `expires_at`, `last_used_at`, `revoked_at`) com tokens opacos no formato `<app_slug>_sk_<token_urlsafe(32)>` exibidos apenas na criação (`POST /api/v1/orgs/{org_id}/api-keys`).
+- `get_api_key_context` e `get_actor_or_api_key` (`app/api/deps.py`) autenticam `Authorization: Bearer <token>`, atualizam `last_used_at` com throttle e `FOR UPDATE SKIP LOCKED` e alimentam o motor ABAC (`Resource.API_KEY`) com escopos explícitos (`org:read`, `files:read`, `files:write`, `admin`).
+- `CsrfOriginMiddleware` dispensa verificação de `Origin`/`Sec-Fetch-Site` apenas quando a requisição traz `Authorization: Bearer` **sem** nenhum cookie, mantendo proteção integral para autenticação baseada em cookie.
+
+---
+
+## AD-045 · Object Storage S3 / Cloudflare R2 via Presigned URLs (SigV4 puro)
+
+**Status**: current.
+
+**Context**: upload de arquivos via servidor web consome memória/workers do Uvicorn e adicionar `boto3` inflamaria a imagem final com SDK síncrono pesado.
+
+**Decision**:
+- Novo módulo `app/core/storage.py` (`S3SigV4Storage`) implementa assinatura **AWS SigV4** usando apenas stdlib (`hmac`, `hashlib`, `http.client`), compatível com Cloudflare R2, AWS S3 e MinIO sem dependências externas.
+- Fluxo em duas etapas com tabela `stored_files` (`pending` → `ready` → `deleted`) e `Resource.FILE` no ABAC:
+  1. `POST /api/v1/orgs/{org_id}/files/presign-upload` valida MIME e tamanho máximo (`S3_ALLOWED_CONTENT_TYPES`, `S3_MAX_UPLOAD_BYTES`) e retorna `upload_url` + `upload_headers` (`PUT` direto do cliente para o bucket).
+  2. `POST /api/v1/orgs/{org_id}/files/{file_id}/confirm` verifica via `HEAD` no S3/R2 antes de marcar `ready`.
+  3. `DELETE /api/v1/orgs/{org_id}/files/{file_id}` marca `deleted` e enfileira remoção física assíncrona no Procrastinate (`storage.delete_object`), enquanto `retention.cleanup` limpa uploads `pending` abandonados após 1 dia.
+- Sem `S3_*` configurado, o app inicia normalmente (endpoints de storage respondem `503 storage not configured`).
+
+---
+
+## AD-046 · Guardrails mecânicos de arquitetura e multi-tenancy no Semgrep
+
+**Status**: current.
+
+**Context**: diversas regras críticas do `AGENTS.md` (isolamento multi-tenant com `to_sql`/`__SCOPE__`, ausência de checagens imperativas em rotas, isolamento de `await session.execute(...)`, proibição de `BaseHTTPMiddleware` para não quebrar streaming/SSE e leitura centralizada de env vars em `Settings`) dependiam apenas de revisão humana ou IA.
+
+**Decision**:
+- Consolidar todas as invariantes verificáveis estaticamente em `semgrep.yml` (14 regras offline com `severity: ERROR`), incluindo `multitenant-list-requires-scope`, `no-raw-scope-placeholder`, `no-is-superuser-check-in-endpoints`, `no-authorize-in-endpoints`, `no-chained-await-execute`, `no-dict-response-model`, `no-base-http-middleware`, `no-print-in-app` e `no-os-environ-in-app`.
+- Mover `SPA_DIST_PATH` de `os.environ` em `app/main.py` para `Settings.spa_dist_path` em `app/core/config.py`.
+- Cobrir as regras com testes automatizados positivos/negativos em `apps/api/tests/test_semgrep_rules.py`.
+
+**Consequences**:
+- Regressões de isolamento multi-tenant, contratos OpenAPI ou armadilhas de runtime são barradas automaticamente no `just semgrep` / `just ci` antes do merge.
+
+---
+
+## AD-047 · Paginação padronizada (`PageOut[T]`) e UI Kit padrão Radix/shadcn
+
+**Status**: current.
+
+**Context**: listagens (`GET /users`, `GET /orgs/{org_id}/files`, `GET /orgs/{org_id}/api-keys`) retornavam arrays nus `list[T]`, sem `total` nem `has_more`, e o frontend tinha apenas poucos primitivos ad-hoc em `src/components/ui/`.
+
+**Decision**:
+- Backend adota `PageOut[T]` (`items`, `total`, `limit`, `offset`, `has_more`) em `app/api/schemas.py` e helper `execute_scoped_page(...)` em `app/db/pagination.py`, mantendo contagem exata e pushdown ABAC via `to_sql(...)`.
+- Frontend adota o padrão idiomático **shadcn/Radix** (`clsx`, `tailwind-merge`, `lucide-react`, `@radix-ui/react-dialog`, `@radix-ui/react-select`, `sonner`) com `cn()`, `Toaster`, `Dialog`, `Select`, `DataTable`, `Pagination`, `EmptyState` e `Skeleton`.
+
+**Consequences**:
+- Contratos paginados uniformes no OpenAPI/TypeScript e componentes acessíveis padrão de mercado fáceis de estender.
+
+---
+
+## AD-048 · Tempo real (SSE via Postgres `LISTEN/NOTIFY`) e i18n tipado (`i18next`)
+
+**Status**: current.
+
+**Context**: aplicações multi-tenant precisam atualizar a UI após mutações assíncronas/colaborativas sem introduzir Redis/PubSub externo, além de suportar múltiplos idiomas com segurança de tipos no frontend.
+
+**Decision**:
+- **SSE + `LISTEN/NOTIFY`** (`app/core/realtime.py` e `GET /api/v1/events/stream`): `RealtimeBroker` mantém **1 única conexão `asyncpg` direta por processo** (nunca via pooler em transaction mode), faz fan-out em memória filtrado por `user_id`/`active_org_id` com fila limitada (64 itens, descarta mais antigo em backpressure) e limite de streams simultâneos por usuário. O endpoint autentica e libera a sessão SQLAlchemy antes de abrir a `StreamingResponse`, evitando vazamento de conexões do pool. `publish_event(...)` emite `pg_notify` na mesma transação (zero phantom event em rollback e zero PII no payload).
+- **i18n** (`i18next` + `react-i18next`): catálogos `pt-BR` e `en` em `apps/web/src/lib/i18n/` com paridade de chaves verificada pelo TypeScript (`satisfies DeepStringRecord<typeof ptBR>`) e `LocaleSwitcher` no cabeçalho.
+
+**Consequences**:
+- Atualizações em tempo real funcionam mantendo a filosofia Postgres-only (**AD-001**) e middlewares ASGI puros sem buffering (**AD-040**).
+
+---
+
+## AD-049 · OAuth 2.0 / OIDC opt-in com PKCE, JWS/JWKS nativo e preservação de 2FA
+
+**Status**: current.
+
+**Context**: produtos B2C e B2B enterprise frequentemente precisam de login social (Google, GitHub) ou SSO corporativo (OIDC), mas sem abrir mão do modelo de sessão opaca revogável, do PII Vault nem da proteção contra account takeover e Login CSRF.
+
+**Decision**:
+- Promover `httpx==0.29.0` para dependência de produção e implementar `app/core/oauth.py` com PKCE (`S256`), `state`/`nonce` atômicos em `auth_tokens` (`kind='oauth_state'`), cookie `HttpOnly` de bind anti-Login-CSRF e validação de assinatura JWS (`RS256`/`ES256`) + JWKS via `cryptography` (cacheado em `kv_cache`).
+- Tabela `user_identities` (`provider`, `provider_subject`, `UNIQUE(provider, provider_subject)`) ligada a `users`; `user_pii.password_hash` torna-se nullable para contas OAuth-only (`UserOut.has_password`).
+- Account linking por e-mail só ocorre quando `email_verified=true` confirmado pelo provedor; se o usuário possuir 2FA ativo, o callback redireciona para `/login?pending_2fa=...&methods=...` em vez de emitir sessão direta.
+- `DELETE /api/v1/auth/identities/{id}` bloqueia lockout (`409`) se o usuário não tiver senha, passkey nem outra identidade vinculada.
+
+**Consequences**:
+- Login social e OIDC funcionam por configuração de ambiente (sem botões nem endpoints ativos quando não configurados) mantendo um único modelo de sessão e auditoria.
+
+---
+
+## AD-050: Webhooks idempotentes, Billing por organização (Asaas API v3) e Entitlements
+
+**Status:** Aceito
+
+### Contexto
+
+Produtos B2B multi-tenant no Brasil precisam de cobrança por organização (PIX, cartão de crédito e boleto) com webhook assíncrono tolerante a reentrega, sem bloquear a resposta HTTP nem acoplar o domínio diretamente a um único gateway (permitindo evoluir no futuro para arquitetura híbrida, ex.: AbacatePay/Efí no PIX + Asaas no cartão).
+
+### Decisão
+
+1. **Abstração via `BillingProvider` Protocol** (`apps/api/app/billing/providers.py`):
+   - `BILLING_PROVIDER=none` (default) usa `NullBillingProvider`: consultas de plano e quotas funcionam com o plano `free` (ou assinatura existente) sem exigir credenciais externas.
+   - `BILLING_PROVIDER=asaas` ativa `AsaasProvider` contra a API v3 do Asaas (`ASAAS_ENV=sandbox|production`, `ASAAS_API_KEY`, `ASAAS_USER_AGENT`, `ASAAS_WEBHOOK_TOKEN`), enviando cabeçalhos `access_token` e `User-Agent` (exigido pelo Asaas em contas novas) e suportando `BillingType` (`UNDEFINED`, `PIX`, `CREDIT_CARD`, `BOLETO`) e criação idempotente de customer por `org_id` via `externalReference`.
+2. **Webhooks idempotentes + Procrastinate** (`webhook_events` + `billing.process_webhook`):
+   - `POST /api/v1/webhooks/{provider}` valida autenticidade na entrada (no Asaas, comparação em tempo constante do header `asaas-access-token` contra `ASAAS_WEBHOOK_TOKEN`, fail-closed quando ausente), persiste em `webhook_events` com constraint única `(provider, external_event_id)` (`ON CONFLICT DO NOTHING`) e enfileira a task Procrastinate `billing.process_webhook` (`max_retries=5`, com DLQ automática), respondendo `200 OK` rápido sem duplicar efeito em replays.
+   - `CsrfOriginMiddleware` dispensa verificação de `Origin` exclusivamente para `/api/v1/webhooks/` sem cookie de sessão; requisições com cookie continuam exigindo origem válida.
+   - `retention.cleanup` remove eventos já processados com mais de 90 dias.
+3. **Estado local de assinatura e Entitlements**:
+   - `org_subscriptions` mantém a assinatura ativa ou histórica por `org_id` (com índices parciais únicos para assinatura vigente e `provider_subscription_id`), enquanto `app/billing/plans.py` e `app/billing/entitlements.py` calculam quotas efetivas (`max_members`, `max_api_keys`, `max_storage_bytes`, `features`, respeitando `entitlement_overrides`) aplicadas nos serviços de organizações e API keys (`enforce_quota`).
+   - `Resource.BILLING` no motor ABAC restringe leitura (`OWNER`/`ADMIN` + superuser) e checkout/cancelamento (`OWNER` + superuser).
+   - `GET /api/v1/orgs/{org_id}/billing`, `POST /api/v1/orgs/{org_id}/billing/checkout` e `POST /api/v1/orgs/{org_id}/billing/cancel` expõem o contrato tipado consumido pela seção **Plano e Cobrança** em `/organization`.
+
+### Consequências
+
+- A troca ou composição híbrida de provedores (ex.: rotear PIX para AbacatePay/Efí mantendo cartão no Asaas) exige apenas nova implementação de `BillingProvider` e registro em `get_billing_provider()`, preservando webhooks idempotentes, entitlements e UI existentes.

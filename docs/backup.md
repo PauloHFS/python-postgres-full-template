@@ -35,6 +35,7 @@ Os scripts em `scripts/` servem para:
 2. **Validação de Sanidade**: Roda `pg_restore --list` (um dump corrompido ou truncado é descartado imediatamente antes de qualquer envio).
 3. **Cifragem opcional**: Se `BACKUP_ENCRYPT_PASSPHRASE` estiver definida, cifra o arquivo com AES-256-CBC via PBKDF2 (`.dump.enc`).
 4. **Envio / Retenção**: Se `RCLONE_BUCKET` estiver configurado, envia via `rclone` para o bucket remoto e limpa arquivos mais antigos que `BACKUP_KEEP_DAYS`. Se não, salva localmente em `BACKUP_DIR`.
+5. **Runtime imutável**: o script não instala pacotes em runtime (`apk add` foi removido). Garanta `openssl` (quando cifrado) e `rclone` (quando remoto) instalados no host — rodando o `backup.sh` no host com `POSTGRES_CONTAINER=postgres` — ou em uma imagem de backup dedicada.
 
 ---
 
