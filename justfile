@@ -14,6 +14,10 @@ init:
     @echo "Aguardando Postgres..."
     @docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 
+# Configura um novo projeto clonado do template (nome, slug, .env, remove TEMPLATE-ONLY)
+init-project *args:
+    bash scripts/init-template.sh {{args}}
+
 # Sobe toda a stack
 up:
     docker compose up -d --build
@@ -139,6 +143,10 @@ validate-compose:
     trap '[ -n "$tmp" ] && rm -f .env' EXIT INT TERM; \
     docker compose -f docker-compose.yml config --quiet && \
     docker compose config --quiet
+
+# Imprime os digests (@sha256:...) atuais das imagens base para pin de release
+docker-pin-digests:
+    bash scripts/pin-docker-digests.sh
 
 # Instala deps Node
 web-install:

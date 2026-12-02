@@ -28,6 +28,8 @@ PG_HOST="${POSTGRES_HOST:-}"
 PG_PORT="${POSTGRES_PORT:-5432}"
 WAIT_ATTEMPTS="${POSTGRES_WAIT_ATTEMPTS:-60}"
 API_INTERNAL_PORT="${API_INTERNAL_PORT:-8000}"
+UVICORN_WORKERS="${UVICORN_WORKERS:-1}"
+UVICORN_GRACEFUL_SHUTDOWN="${UVICORN_GRACEFUL_SHUTDOWN:-25}"
 # X-Forwarded-For só é confiado vindo do proxy (loopback por padrão). Sem
 # isso qualquer cliente forja o IP e ganha um bucket novo de rate limit.
 # O uvicorn lê esta variável; nunca use "*" em produção.
@@ -82,11 +84,13 @@ case "$ROLE" in
     exec alembic upgrade head
     ;;
   api)
-    echo "[entrypoint] Subindo uvicorn na porta interna ${API_INTERNAL_PORT}..."
+    echo "[entrypoint] Subindo uvicorn na porta interna ${API_INTERNAL_PORT} (workers=${UVICORN_WORKERS})..."
     # --proxy-headers usa FORWARDED_ALLOW_IPS (exportado acima).
     exec uvicorn app.main:app \
       --host "${API_HOST:-0.0.0.0}" \
       --port "${API_INTERNAL_PORT}" \
+      --workers "${UVICORN_WORKERS}" \
+      --timeout-graceful-shutdown "${UVICORN_GRACEFUL_SHUTDOWN}" \
       --proxy-headers
     ;;
   worker)

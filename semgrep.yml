@@ -84,3 +84,156 @@ rules:
         - "/apps/web/e2e/**"
       exclude:
         - "/apps/web/src/api/schema.d.ts"
+
+  - id: multitenant-list-requires-scope
+    languages: [python]
+    severity: ERROR
+    message: >-
+      AGENTS.md: toda listagem que recebe `actor: Actor` em servicos deve
+      empurrar o escopo ABAC para o Postgres via `to_sql(...)` (e `__SCOPE__`).
+    patterns:
+      - pattern: |
+          async def $FN(..., actor: Actor, ...):
+              ...
+              await $SESSION.execute(...)
+              ...
+      - metavariable-regex:
+          metavariable: $FN
+          regex: "^list_.*"
+      - pattern-not: |
+          async def $FN(..., actor: Actor, ...):
+              ...
+              to_sql(...)
+              ...
+      - pattern-not: |
+          async def $FN(..., actor: Actor, ...):
+              ...
+              execute_scoped_page(...)
+              ...
+    paths:
+      include:
+        - "/apps/api/app/services/**"
+
+  - id: no-raw-scope-placeholder
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Nunca passe SQL contendo `__SCOPE__` diretamente para `text(...)`; use
+      `SqlFilter.apply(...)` em `app/permissions/sql.py`.
+    patterns:
+      - pattern: text($SQL)
+      - metavariable-regex:
+          metavariable: $SQL
+          regex: ".*__SCOPE__.*"
+    paths:
+      include:
+        - "/apps/api/app/**"
+      exclude:
+        - "/apps/api/app/permissions/sql.py"
+
+  - id: no-is-superuser-check-in-endpoints
+    languages: [python]
+    severity: ERROR
+    message: >-
+      AGENTS.md: nao adicione checagens imperativas de `is_superuser` em rotas.
+      Toda autorizacao pertence ao motor ABAC (`app/permissions`) nos servicos.
+    pattern-either:
+      - pattern: |
+          if <... $X.is_superuser ...>:
+              ...
+      - pattern: |
+          if <... $X["is_superuser"] ...>:
+              ...
+    paths:
+      include:
+        - "/apps/api/app/api/v1/endpoints/**"
+
+  - id: no-authorize-in-endpoints
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Autorizacao nao vive em rotas: chame `authorize`/`authorize_class`/`to_sql`
+      na camada de servico (`app/services/**`).
+    pattern-either:
+      - pattern: authorize(...)
+      - pattern: authorize_class(...)
+      - pattern: to_sql(...)
+    paths:
+      include:
+        - "/apps/api/app/api/v1/endpoints/**"
+      exclude:
+        - "/apps/api/app/api/v1/endpoints/permissions.py"
+
+  - id: no-chained-await-execute
+    languages: [python]
+    severity: ERROR
+    message: >-
+      AGENTS.md: `AsyncSession.execute` e corrotina; isole `(await session.execute(...))`
+      antes de encadear `.mappings()`, `.first()`, `.all()` ou `.scalar*()`.
+    patterns:
+      - pattern-either:
+          - pattern: await $S.execute(...).mappings(...).$M(...)
+          - pattern: await $S.execute(...).scalars(...).$M(...)
+          - pattern: await $S.execute(...).$M(...)
+      - metavariable-regex:
+          metavariable: $M
+          regex: "^(mappings|scalars|first|all|one|one_or_none|scalar|scalar_one|scalar_one_or_none)$"
+    paths:
+      include:
+        - "/apps/api/app/**"
+
+  - id: no-dict-response-model
+    languages: [python]
+    severity: ERROR
+    message: >-
+      AGENTS.md: `dict[str, Any]` como `response_model` vira `Record<string, never>`
+      no TypeScript. Declare um modelo Pydantic explicito.
+    pattern-either:
+      - pattern: "@$R.$M(..., response_model=dict, ...)"
+      - pattern: "@$R.$M(..., response_model=dict[...], ...)"
+      - pattern: "@$R.$M(..., response_model=list[dict], ...)"
+      - pattern: "@$R.$M(..., response_model=list[dict[...]], ...)"
+    paths:
+      include:
+        - "/apps/api/app/api/v1/endpoints/**"
+
+  - id: no-base-http-middleware
+    languages: [python]
+    severity: ERROR
+    message: >-
+      AD-040: use middlewares ASGI puros (`scope`, `receive`, `send`), nunca
+      `BaseHTTPMiddleware` (faz buffer de SSE e perde contextvars).
+    pattern-either:
+      - pattern: from starlette.middleware.base import BaseHTTPMiddleware
+      - pattern: BaseHTTPMiddleware
+    paths:
+      include:
+        - "/apps/api/app/**"
+
+  - id: no-print-in-app
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Use o logger estruturado (`get_logger` / `structlog`) em producao no lugar
+      de `print(...)`.
+    pattern: print(...)
+    paths:
+      include:
+        - "/apps/api/app/**"
+      exclude:
+        - "/apps/api/app/cli.py"
+
+  - id: no-os-environ-in-app
+    languages: [python]
+    severity: ERROR
+    message: >-
+      AGENTS.md: leia configuracoes via `Settings` (`app.core.config.settings`),
+      nunca via `os.environ` ou `os.getenv` direto no codigo do app.
+    pattern-either:
+      - pattern: os.environ
+      - pattern: os.getenv(...)
+    paths:
+      include:
+        - "/apps/api/app/**"
+      exclude:
+        - "/apps/api/app/core/config.py"

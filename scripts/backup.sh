@@ -190,15 +190,10 @@ if [[ -n "$RCLONE_BUCKET" && "${RCLONE_REMOTE_NAME}" == "r2" ]]; then
   fi
 fi
 
-# Auto-instala openssl / rclone no Alpine (ex.: container postgres:18-alpine)
-# caso sejam necessários e não estejam presentes.
-if [[ -n "$BACKUP_ENCRYPT_PASSPHRASE" ]] && ! command -v openssl >/dev/null 2>&1 && command -v apk >/dev/null 2>&1 && [[ "$(id -u)" -eq 0 ]]; then
-  echo "[backup] instalando openssl via apk..."
-  apk add --no-cache -q openssl
-fi
-if [[ -n "$RCLONE_BUCKET" ]] && ! command -v rclone >/dev/null 2>&1 && command -v apk >/dev/null 2>&1 && [[ "$(id -u)" -eq 0 ]]; then
-  echo "[backup] instalando rclone via apk..."
-  apk add --no-cache -q rclone
+# Pré-condição de runtime imutável: o script não instala pacotes em execução.
+if [[ -n "$RCLONE_BUCKET" ]] && ! command -v rclone >/dev/null 2>&1; then
+  echo "[backup] ERRO: RCLONE_BUCKET definida, mas rclone não está no PATH (instale no host ou use uma imagem de backup dedicada)" >&2
+  exit 1
 fi
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
