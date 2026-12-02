@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import QRCode from 'qrcode'
 import type { FormEvent } from 'react'
 import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router'
 
 import { ApiError } from '../api/client'
@@ -9,18 +10,25 @@ import { AuthApi, TwoFactorApi, UsersApi } from '../api/endpoints'
 import {
   queryKeys,
   useAppConfigQuery,
+  useIdentitiesQuery,
   useSessionsQuery,
   useTwoFactorStatusQuery,
 } from '../api/queries'
 import type { PasskeyRegisterIn } from '../api/types'
+import { ConnectedAccountsSection } from '../components/security/ConnectedAccountsSection'
+import { PasskeysSection } from '../components/security/PasskeysSection'
+import { PasswordSection } from '../components/security/PasswordSection'
+import { PrivacyDangerZone } from '../components/security/PrivacyDangerZone'
+import { SessionsSection } from '../components/security/SessionsSection'
+import { TotpSection } from '../components/security/TotpSection'
 import { Alert } from '../components/ui/Alert'
-import { Badge } from '../components/ui/Badge'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
+import { LocaleSwitcher } from '../components/ui/LocaleSwitcher'
 import { PasswordConfirmModal } from '../components/ui/PasswordConfirmModal'
 import { useAuth } from '../lib/auth'
 import { bytesToBase64Url } from '../lib/base64'
 import { humanizeError } from '../lib/errors'
-import { evaluatePasswordStrength, validateNistPasswordClient } from '../lib/password'
+import { validateNistPasswordClient } from '../lib/password'
 import { toRegistrationOptions } from '../lib/webauthn'
 
 type Stage = 'idle' | 'scanning' | 'enabled'
@@ -30,30 +38,73 @@ type StepUpAction =
   | { kind: 'totp-regenerate' }
   | { kind: 'totp-reconfigure' }
   | { kind: 'passkey-delete'; id: string; name: string }
+  | { kind: 'identity-unlink'; id: string; provider: string }
   | { kind: 'delete-account' }
   | null
 
-/**
- * Página de Segurança:
- * - Status e gestão de TOTP (ativar, desativar, regenerar recovery codes)
- * - Registro, listagem e remoção de Passkeys (WebAuthn)
- * - Gestão de sessões ativas
- * - Alteração de senha
- * - Exclusão da própria conta
- */
+function resolveStepUpMeta(action: StepUpAction) {
+  if (!action) return { title: '', description: '', confirmLabel: 'Confirmar' }
+  if (action.kind === 'totp-disable') {
+    return {
+      title: 'Desativar autenticador TOTP',
+      description: 'Confirme sua senha atual para remover a exigência de TOTP da sua conta.',
+      confirmLabel: 'Desativar TOTP',
+    }
+  }
+  if (action.kind === 'totp-regenerate') {
+    return {
+      title: 'Gerar novos códigos de recuperação',
+      description:
+        'Todos os códigos de recuperação atuais serão invalidados após confirmar sua senha.',
+      confirmLabel: 'Gerar novos códigos',
+    }
+  }
+  if (action.kind === 'totp-reconfigure') {
+    return {
+      title: 'Reconfigurar autenticador TOTP',
+      description: 'Confirme sua senha atual para gerar um novo segredo TOTP.',
+      confirmLabel: 'Continuar',
+    }
+  }
+  if (action.kind === 'delete-account') {
+    return {
+      title: 'Excluir sua conta permanentemente',
+      description:
+        'Esta ação remove permanentemente seus dados pessoais e encerra todas as sessões. Confirme sua senha atual para prosseguir.',
+      confirmLabel: 'Excluir permanentemente',
+    }
+  }
+  if (action.kind === 'identity-unlink') {
+    return {
+      title: 'Desvincular conta externa',
+      description: `Confirme sua senha atual para desvincular ${action.provider}.`,
+      confirmLabel: 'Desvincular',
+    }
+  }
+  return {
+    title: 'Remover passkey',
+    description: `Confirme sua senha atual para remover "${action.name}".`,
+    confirmLabel: 'Remover passkey',
+  }
+}
+
 export function Security() {
-  const { user, logout } = useAuth()
+  const { t } = useTranslation()
+  const { user, logout, refresh: refreshAuth } = useAuth()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
   const statusQuery = useTwoFactorStatusQuery(Boolean(user))
   const sessionsQuery = useSessionsQuery(Boolean(user))
+  const identitiesQuery = useIdentitiesQuery(Boolean(user))
   const appConfigQuery = useAppConfigQuery()
 
   const totpEnabled = statusQuery.data?.totp_enabled ?? false
   const recoveryRemaining = statusQuery.data?.recovery_codes_remaining ?? 0
   const passkeys = statusQuery.data?.passkeys ?? []
   const sessions = sessionsQuery.data ?? []
+  const identities = identitiesQuery.data ?? []
+  const oauthProviders = appConfigQuery.data?.oauth_providers ?? []
 
   const [scanning, setScanning] = useState(false)
   const [passkeyName, setPasskeyName] = useState('')
@@ -67,14 +118,12 @@ export function Security() {
   const [copyStatus, setCopyStatus] = useState<CopyStatus>('idle')
   const [savedCodes, setSavedCodes] = useState(false)
 
-  // Modais acessíveis (step-up auth e confirmações destrutivas)
   const [stepUpAction, setStepUpAction] = useState<StepUpAction>(null)
   const [stepUpError, setStepUpError] = useState<string | null>(null)
   const [stepUpBusy, setStepUpBusy] = useState(false)
   const [confirmRevokeOthers, setConfirmRevokeOthers] = useState(false)
   const [exportBusy, setExportBusy] = useState(false)
 
-  // Troca de senha
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmNewPassword, setConfirmNewPassword] = useState('')
@@ -186,6 +235,11 @@ export function Security() {
         await TwoFactorApi.passkeyDelete(stepUpAction.id)
         setSuccess('Passkey removida.')
         await queryClient.invalidateQueries({ queryKey: queryKeys.twofa.status })
+      } else if (stepUpAction.kind === 'identity-unlink') {
+        await AuthApi.reauth({ current_password: password })
+        await AuthApi.unlinkIdentity(stepUpAction.id)
+        setSuccess('Conta externa desvinculada.')
+        await queryClient.invalidateQueries({ queryKey: queryKeys.auth.identities })
       } else if (stepUpAction.kind === 'delete-account') {
         if (!user) return
         await AuthApi.reauth({ current_password: password })
@@ -213,18 +267,15 @@ export function Security() {
       const credential = await navigator.credentials.create({
         publicKey: toRegistrationOptions(options),
       })
-
       if (!(credential instanceof PublicKeyCredential)) {
         setError('Registro cancelado.')
         return
       }
-
       const resp = credential.response
       if (!(resp instanceof AuthenticatorAttestationResponse)) {
         setError('Resposta inesperada do autenticador.')
         return
       }
-
       const payload: PasskeyRegisterIn = {
         challenge,
         name: passkeyName.trim() ? passkeyName.trim() : undefined,
@@ -271,14 +322,21 @@ export function Security() {
     setPwdBusy(true)
     try {
       await AuthApi.changePassword({
-        current_password: currentPassword,
+        current_password: user?.has_password === false ? null : currentPassword,
         new_password: newPassword,
       })
       setCurrentPassword('')
       setNewPassword('')
       setConfirmNewPassword('')
-      setPwdSuccess('Senha alterada com sucesso.')
-      await queryClient.invalidateQueries({ queryKey: queryKeys.auth.sessions })
+      setPwdSuccess(
+        user?.has_password === false
+          ? 'Senha definida com sucesso.'
+          : 'Senha alterada com sucesso.',
+      )
+      await Promise.all([
+        refreshAuth(),
+        queryClient.invalidateQueries({ queryKey: queryKeys.auth.sessions }),
+      ])
     } catch (err) {
       setPwdError(humanizeError(err, 'Senha atual incorreta.'))
     } finally {
@@ -337,349 +395,77 @@ export function Security() {
     URL.revokeObjectURL(url)
   }
 
-  const stepUpMeta = (() => {
-    if (!stepUpAction) {
-      return { title: '', description: '', confirmLabel: 'Confirmar' }
-    }
-    if (stepUpAction.kind === 'totp-disable') {
-      return {
-        title: 'Desativar autenticador TOTP',
-        description: 'Confirme sua senha atual para remover a exigência de TOTP da sua conta.',
-        confirmLabel: 'Desativar TOTP',
-      }
-    }
-    if (stepUpAction.kind === 'totp-regenerate') {
-      return {
-        title: 'Gerar novos códigos de recuperação',
-        description:
-          'Todos os códigos de recuperação atuais serão invalidados após confirmar sua senha.',
-        confirmLabel: 'Gerar novos códigos',
-      }
-    }
-    if (stepUpAction.kind === 'totp-reconfigure') {
-      return {
-        title: 'Reconfigurar autenticador TOTP',
-        description: 'Confirme sua senha atual para gerar um novo segredo TOTP.',
-        confirmLabel: 'Continuar',
-      }
-    }
-    if (stepUpAction.kind === 'delete-account') {
-      return {
-        title: 'Excluir sua conta permanentemente',
-        description:
-          'Esta ação remove permanentemente seus dados pessoais e encerra todas as sessões. Confirme sua senha atual para prosseguir.',
-        confirmLabel: 'Excluir permanentemente',
-      }
-    }
-    return {
-      title: 'Remover passkey',
-      description: `Confirme sua senha atual para remover "${stepUpAction.name}".`,
-      confirmLabel: 'Remover passkey',
-    }
-  })()
-
+  const stepUpMeta = resolveStepUpMeta(stepUpAction)
   const otherSessionsCount = sessions.filter((s) => !s.is_current).length
 
   return (
     <main className="mx-auto max-w-2xl space-y-8 p-4 sm:p-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold sm:text-2xl">Segurança</h1>
-          <p className="text-sm text-slate-500">Adicione uma segunda camada além da senha.</p>
+          <h1 className="text-xl font-semibold sm:text-2xl">{t('security.title')}</h1>
+          <p className="text-sm text-slate-500">{t('security.subtitle')}</p>
         </div>
-        <Link to="/dashboard" className="btn-ghost">
-          ← Dashboard
-        </Link>
+        <div className="flex items-center gap-2">
+          <LocaleSwitcher />
+          <Link to="/dashboard" className="btn-ghost">
+            {t('common.backToDashboard')}
+          </Link>
+        </div>
       </header>
 
-      <section className="card space-y-4">
-        <header className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-base font-semibold">Autenticador (TOTP)</h2>
-          {(stage === 'enabled' || totpEnabled) && <Badge variant="success">Ativado ✓</Badge>}
-        </header>
+      <TotpSection
+        stage={stage}
+        totpEnabled={totpEnabled}
+        busy={busy}
+        secret={secret}
+        qrDataUrl={qrDataUrl}
+        code={code}
+        error={error}
+        recoveryRemaining={recoveryRemaining}
+        recoveryCodes={recoveryCodes}
+        copyStatus={copyStatus}
+        savedCodes={savedCodes}
+        onCodeChange={setCode}
+        onStartTotp={() => void startTotp()}
+        onConfirmTotp={confirmTotp}
+        onCopyCodes={() => void copyRecoveryCodes()}
+        onDownloadCodes={downloadRecoveryCodes}
+        onSavedCodesChange={setSavedCodes}
+        onRequestRegenerate={() => {
+          setStepUpError(null)
+          setStepUpAction({ kind: 'totp-regenerate' })
+        }}
+        onRequestReconfigure={() => {
+          setStepUpError(null)
+          setStepUpAction({ kind: 'totp-reconfigure' })
+        }}
+        onRequestDisable={() => {
+          setStepUpError(null)
+          setStepUpAction({ kind: 'totp-disable' })
+        }}
+      />
 
-        {stage === 'idle' && (
-          <button
-            type="button"
-            onClick={() => void startTotp()}
-            disabled={busy}
-            className="btn-primary w-full sm:w-auto"
-          >
-            {busy ? 'Gerando…' : 'Configurar TOTP'}
-          </button>
-        )}
+      <PasskeysSection
+        passkeys={passkeys}
+        passkeyName={passkeyName}
+        busy={busy}
+        onPasskeyNameChange={setPasskeyName}
+        onRegisterPasskey={() => void registerPasskey()}
+        onRequestDeletePasskey={(id, name) => {
+          setStepUpError(null)
+          setStepUpAction({ kind: 'passkey-delete', id, name })
+        }}
+      />
 
-        {stage === 'scanning' && (
-          <div className="space-y-4">
-            <p className="text-sm text-slate-600">
-              Escaneie o QR no app (Google Authenticator, 1Password, etc).
-            </p>
-            <div className="flex flex-col items-center gap-3">
-              {qrDataUrl && (
-                <img
-                  src={qrDataUrl}
-                  alt="QR code para configurar o autenticador"
-                  width={240}
-                  height={240}
-                  className="h-auto w-full max-w-[240px] rounded border"
-                />
-              )}
-              <details className="w-full text-xs text-slate-500">
-                <summary className="min-h-12 cursor-pointer py-3">
-                  Não consegue escanear? Digite manualmente.
-                </summary>
-                <code className="mt-2 block break-all rounded bg-slate-100 p-2">{secret}</code>
-              </details>
-            </div>
-            <form onSubmit={confirmTotp} className="flex flex-col gap-2 sm:flex-row">
-              <div className="space-y-1 sm:flex-1">
-                <label htmlFor="totp-code" className="block text-sm text-slate-700">
-                  Código de verificação
-                </label>
-                <input
-                  id="totp-code"
-                  type="text"
-                  inputMode="numeric"
-                  pattern="[0-9]{6}"
-                  maxLength={6}
-                  autoComplete="one-time-code"
-                  placeholder="123456"
-                  required
-                  value={code}
-                  onChange={(e) => setCode(e.target.value)}
-                  aria-invalid={error !== null}
-                  aria-describedby={error ? 'totp-code-hint page-error' : 'totp-code-hint'}
-                  className="input"
-                />
-                <p id="totp-code-hint" className="text-xs text-slate-500">
-                  Digite o código de 6 dígitos gerado pelo app.
-                </p>
-              </div>
-              <button
-                type="submit"
-                disabled={busy || code.length !== 6}
-                className="btn-primary self-end sm:self-auto"
-              >
-                Ativar
-              </button>
-            </form>
-          </div>
-        )}
-
-        {stage === 'enabled' && (
-          <div className="space-y-4">
-            <p className="text-sm text-slate-600">
-              Códigos de recuperação disponíveis:{' '}
-              <span className="font-semibold text-slate-900">{recoveryRemaining}</span>
-            </p>
-
-            {recoveryCodes.length > 0 && (
-              <div className="space-y-3">
-                <p className="text-sm text-slate-600">
-                  Estes códigos serão exibidos apenas uma vez. Baixe ou copie antes de sair desta
-                  página. Cada um serve uma única vez.
-                </p>
-                <p className="text-sm font-medium">Seus códigos de recuperação</p>
-                <pre className="grid grid-cols-1 gap-1 rounded bg-slate-100 p-3 font-mono text-xs sm:grid-cols-2">
-                  {recoveryCodes.map((c) => (
-                    <code key={c} className="break-all">
-                      {c}
-                    </code>
-                  ))}
-                </pre>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <button
-                    type="button"
-                    onClick={() => void copyRecoveryCodes()}
-                    className="btn-ghost w-full sm:w-auto"
-                  >
-                    Copiar códigos
-                  </button>
-                  <button
-                    type="button"
-                    onClick={downloadRecoveryCodes}
-                    className="btn-ghost w-full sm:w-auto"
-                  >
-                    Baixar .txt
-                  </button>
-                </div>
-                {copyStatus === 'copied' && <Alert variant="success">Códigos copiados.</Alert>}
-                {copyStatus === 'failed' && (
-                  <Alert variant="error">Não foi possível copiar. Use “Baixar .txt”.</Alert>
-                )}
-                <label className="flex min-h-12 items-center gap-2 text-sm text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={savedCodes}
-                    onChange={(e) => setSavedCodes(e.target.checked)}
-                    className="h-5 w-5 rounded border-slate-300"
-                  />
-                  <span>Salvei os códigos em um local seguro.</span>
-                </label>
-                {savedCodes && (
-                  <Alert variant="success">Tudo certo. Você pode fechar esta página.</Alert>
-                )}
-              </div>
-            )}
-
-            <div className="flex flex-wrap gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setStepUpError(null)
-                  setStepUpAction({ kind: 'totp-regenerate' })
-                }}
-                disabled={busy}
-                className="btn-ghost"
-              >
-                Gerar novos códigos
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setStepUpError(null)
-                  setStepUpAction({ kind: 'totp-reconfigure' })
-                }}
-                disabled={busy}
-                className="btn-ghost"
-              >
-                Reconfigurar TOTP
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setStepUpError(null)
-                  setStepUpAction({ kind: 'totp-disable' })
-                }}
-                disabled={busy}
-                className="btn-ghost text-red-600 hover:bg-red-50"
-              >
-                Desativar TOTP
-              </button>
-            </div>
-          </div>
-        )}
-      </section>
-
-      <section className="card space-y-4">
-        <header>
-          <h2 className="text-base font-semibold">Passkey (sem senha)</h2>
-          <p className="text-xs text-slate-500">
-            Use sua digital, face ou chave física para entrar direto ou como segundo fator.
-          </p>
-        </header>
-
-        {passkeys.length > 0 && (
-          <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
-            {passkeys.map((pk) => (
-              <li
-                key={pk.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
-              >
-                <div>
-                  <p className="font-medium text-slate-800">{pk.name}</p>
-                  <p className="text-xs text-slate-500">
-                    Criada em {new Date(pk.created_at).toLocaleDateString('pt-BR')}
-                    {pk.last_used_at
-                      ? ` · Último uso: ${new Date(pk.last_used_at).toLocaleString('pt-BR')}`
-                      : ' · Nunca usada'}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStepUpError(null)
-                    setStepUpAction({ kind: 'passkey-delete', id: pk.id, name: pk.name })
-                  }}
-                  disabled={busy}
-                  className="btn-ghost text-xs text-red-600 hover:bg-red-50"
-                >
-                  Remover
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <input
-            type="text"
-            placeholder="Nome do dispositivo (ex.: MacBook, iPhone)"
-            maxLength={100}
-            value={passkeyName}
-            onChange={(e) => setPasskeyName(e.target.value)}
-            aria-label="Nome da passkey"
-            className="input sm:flex-1"
-          />
-          <button
-            type="button"
-            onClick={() => void registerPasskey()}
-            disabled={busy}
-            className="btn-primary w-full sm:w-auto"
-          >
-            {busy ? 'Aguardando autenticador…' : 'Registrar passkey'}
-          </button>
-        </div>
-      </section>
-
-      <section className="card space-y-4">
-        <header className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold">Sessões ativas</h2>
-            <p className="text-xs text-slate-500">Dispositivos com sessão ativa na sua conta.</p>
-          </div>
-          {otherSessionsCount > 0 && (
-            <button
-              type="button"
-              disabled={revokeOthersMutation.isPending}
-              onClick={() => setConfirmRevokeOthers(true)}
-              className="btn-ghost text-xs text-red-600 hover:bg-red-50"
-            >
-              Encerrar outras sessões
-            </button>
-          )}
-        </header>
-
-        {sessionsQuery.isLoading ? (
-          <p role="status" className="text-sm text-slate-500">
-            Carregando sessões…
-          </p>
-        ) : sessions.length === 0 ? (
-          <p className="text-sm text-slate-500">Nenhuma sessão ativa listada.</p>
-        ) : (
-          <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
-            {sessions.map((s) => (
-              <li
-                key={s.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
-              >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="truncate font-medium text-slate-800">
-                      {s.user_agent || 'Navegador desconhecido'}
-                    </span>
-                    {s.is_current && <Badge variant="brand">Atual</Badge>}
-                  </div>
-                  <p className="text-xs text-slate-500">
-                    IP: {s.ip ?? '—'} · Última atividade:{' '}
-                    {new Date(s.last_seen).toLocaleString('pt-BR')}
-                  </p>
-                </div>
-                {!s.is_current && (
-                  <button
-                    type="button"
-                    disabled={revokeSessionMutation.isPending}
-                    onClick={() => revokeSessionMutation.mutate(s.id)}
-                    className="btn-ghost text-xs text-red-600 hover:bg-red-50"
-                  >
-                    Revogar
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      <SessionsSection
+        sessions={sessions}
+        isLoading={sessionsQuery.isLoading}
+        otherSessionsCount={otherSessionsCount}
+        revokePending={revokeSessionMutation.isPending}
+        revokeOthersPending={revokeOthersMutation.isPending}
+        onRevokeSession={(id) => revokeSessionMutation.mutate(id)}
+        onRequestRevokeOthers={() => setConfirmRevokeOthers(true)}
+      />
 
       {success && <Alert variant="success">{success}</Alert>}
       {error && (
@@ -688,123 +474,53 @@ export function Security() {
         </div>
       )}
 
-      <section className="card space-y-4">
-        <header>
-          <h2 className="text-base font-semibold">Alterar senha</h2>
-          <p className="text-xs text-slate-500">
-            Ao alterar sua senha, outras sessões ativas serão desconectadas.
-          </p>
-        </header>
-        <form onSubmit={handleChangePassword} className="space-y-3">
-          <div className="space-y-1">
-            <label htmlFor="sec-current-password" className="block text-sm text-slate-700">
-              Senha atual
-            </label>
-            <input
-              id="sec-current-password"
-              type="password"
-              autoComplete="current-password"
-              required
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              className="input"
-            />
-          </div>
-          <div className="space-y-1">
-            <label htmlFor="sec-new-password" className="block text-sm text-slate-700">
-              Nova senha (mínimo 8 caracteres)
-            </label>
-            <input
-              id="sec-new-password"
-              type="password"
-              autoComplete="new-password"
-              minLength={8}
-              maxLength={72}
-              required
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              className="input"
-            />
-            {newPassword && (
-              <div className="space-y-1 pt-1" aria-live="polite">
-                <div className="flex gap-1">
-                  {[1, 2, 3, 4].map((bar) => {
-                    const st = evaluatePasswordStrength(newPassword, user?.email)
-                    return (
-                      <div
-                        key={bar}
-                        className={`h-1.5 flex-1 rounded-full transition-colors ${
-                          st.score >= bar ? st.colorClass : 'bg-slate-200'
-                        }`}
-                      />
-                    )
-                  })}
-                </div>
-                <p className="text-xs text-slate-600">
-                  {evaluatePasswordStrength(newPassword, user?.email).label}
-                </p>
-              </div>
-            )}
-          </div>
-          <div className="space-y-1">
-            <label htmlFor="sec-confirm-new-password" className="block text-sm text-slate-700">
-              Confirmar nova senha
-            </label>
-            <input
-              id="sec-confirm-new-password"
-              type="password"
-              autoComplete="new-password"
-              minLength={8}
-              maxLength={72}
-              required
-              value={confirmNewPassword}
-              onChange={(e) => setConfirmNewPassword(e.target.value)}
-              className="input"
-            />
-          </div>
-          {pwdError && <Alert variant="error">{pwdError}</Alert>}
-          {pwdSuccess && <Alert variant="success">{pwdSuccess}</Alert>}
-          <button type="submit" disabled={pwdBusy} className="btn-primary w-full sm:w-auto">
-            {pwdBusy ? 'Salvando…' : 'Atualizar senha'}
-          </button>
-        </form>
-      </section>
+      <ConnectedAccountsSection
+        identities={identities}
+        availableProviders={oauthProviders}
+        busy={busy || stepUpBusy}
+        onUnlink={(identity) => {
+          setStepUpError(null)
+          setError(null)
+          if (user?.has_password === false) {
+            void AuthApi.unlinkIdentity(identity.id)
+              .then(async () => {
+                setSuccess('Conta externa desvinculada.')
+                await queryClient.invalidateQueries({ queryKey: queryKeys.auth.identities })
+              })
+              .catch((err) => {
+                setError(humanizeError(err, 'Não foi possível desvincular a conta.'))
+              })
+            return
+          }
+          setStepUpAction({
+            kind: 'identity-unlink',
+            id: identity.id,
+            provider: identity.provider,
+          })
+        }}
+      />
 
-      <section className="card space-y-3">
-        <header>
-          <h2 className="text-base font-semibold">Privacidade e dados (LGPD)</h2>
-          <p className="text-xs text-slate-500">
-            Baixe uma cópia estruturada em JSON dos seus dados de perfil, organizações, sessões e
-            passkeys.
-          </p>
-        </header>
-        <button
-          type="button"
-          onClick={() => void handleExportMyData()}
-          disabled={exportBusy}
-          className="btn-ghost"
-        >
-          {exportBusy ? 'Exportando…' : 'Exportar meus dados (JSON)'}
-        </button>
-      </section>
+      <PasswordSection
+        userEmail={user?.email}
+        hasPassword={user?.has_password ?? true}
+        currentPassword={currentPassword}
+        newPassword={newPassword}
+        confirmNewPassword={confirmNewPassword}
+        busy={pwdBusy}
+        error={pwdError}
+        success={pwdSuccess}
+        onCurrentPasswordChange={setCurrentPassword}
+        onNewPasswordChange={setNewPassword}
+        onConfirmNewPasswordChange={setConfirmNewPassword}
+        onSubmit={handleChangePassword}
+      />
 
-      <section className="card space-y-3 border-red-200">
-        <header>
-          <h2 className="text-base font-semibold text-red-700">Zona de perigo</h2>
-          <p className="text-xs text-slate-500">
-            Exclui permanentemente seus dados pessoais, sessões e credenciais 2FA (exige confirmação
-            de senha).
-          </p>
-        </header>
-        <button
-          type="button"
-          onClick={() => setStepUpAction({ kind: 'delete-account' })}
-          disabled={busy || stepUpBusy}
-          className="btn-ghost text-red-600 ring-red-200 hover:bg-red-50"
-        >
-          Excluir minha conta
-        </button>
-      </section>
+      <PrivacyDangerZone
+        exportBusy={exportBusy}
+        deleteDisabled={busy || stepUpBusy}
+        onExportMyData={() => void handleExportMyData()}
+        onRequestDeleteAccount={() => setStepUpAction({ kind: 'delete-account' })}
+      />
 
       <PasswordConfirmModal
         open={stepUpAction !== null}

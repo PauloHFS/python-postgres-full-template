@@ -133,8 +133,8 @@ test('GET /users como admin lista o admin semeado', async ({ request }) => {
   const res = await admin.get('/api/v1/users')
   expect(res.status()).toBe(200)
 
-  const users = (await res.json()) as UserOut[]
-  expect(users.map((user) => user.email)).toContain(ADMIN_EMAIL)
+  const page = (await res.json()) as { items: UserOut[] }
+  expect(page.items.map((user) => user.email)).toContain(ADMIN_EMAIL)
 })
 
 test('GET /users como usuário comum responde 403', async ({ request }) => {
@@ -233,7 +233,7 @@ test('DELETE /users/{id} de outro usuário como comum responde 403 e alvo perman
   // Prova que o 403 não apagou nada: o alvo ainda aparece na lista do admin.
   const list = await admin.get('/api/v1/users?limit=100')
   expect(list.status()).toBe(200)
-  const emails = ((await list.json()) as UserOut[]).map((user) => user.email)
+  const emails = ((await list.json()) as { items: UserOut[] }).items.map((user) => user.email)
   expect(emails).toContain(target.email)
 
   // Limpeza do alvo (o próprio teste criou).

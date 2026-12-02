@@ -26,6 +26,20 @@ describe('humanizeError', () => {
     expect(humanizeError(new ApiError(503, 'Down'))).toContain('O servidor falhou')
   })
 
+  it('traduz detail técnicos estáveis da API para PT-BR', () => {
+    expect(humanizeError(new ApiError(422, 'password is too common'))).toContain('muito comum')
+    expect(humanizeError(new ApiError(422, 'password cannot match email'))).toContain(
+      'igual ao seu e-mail',
+    )
+    expect(humanizeError(new ApiError(400, 'invalid or expired token'))).toContain(
+      'Link inválido ou expirado',
+    )
+    expect(humanizeError(new ApiError(409, 'email already registered'))).toBe(
+      'Este e-mail já está cadastrado.',
+    )
+    expect(humanizeError(new ApiError(403, 'email not verified'))).toContain('Confirme seu e-mail')
+  })
+
   it('trata falhas de rede/desconhecidas', () => {
     expect(humanizeError(new TypeError('Failed to fetch'))).toContain('conectar ao servidor')
   })

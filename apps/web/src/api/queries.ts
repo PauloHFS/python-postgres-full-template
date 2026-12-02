@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 
 import {
   AuthApi,
+  BillingApi,
   ConfigApi,
   HealthApi,
   OrgsApi,
@@ -16,6 +17,7 @@ export const queryKeys = {
   auth: {
     me: ['auth', 'me'] as const,
     sessions: ['auth', 'sessions'] as const,
+    identities: ['auth', 'identities'] as const,
   },
   permissions: {
     me: ['permissions', 'me'] as const,
@@ -27,8 +29,12 @@ export const queryKeys = {
     list: ['orgs', 'list'] as const,
     members: (orgId: string) => ['orgs', 'members', orgId] as const,
   },
+  billing: {
+    org: (orgId: string) => ['billing', 'org', orgId] as const,
+  },
   users: {
-    list: ['users', 'list'] as const,
+    all: ['users', 'list'] as const,
+    list: (limit = 50, offset = 0) => ['users', 'list', limit, offset] as const,
   },
 }
 
@@ -66,6 +72,14 @@ export function useSessionsQuery(enabled = true) {
   })
 }
 
+export function useIdentitiesQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.auth.identities,
+    queryFn: AuthApi.listIdentities,
+    enabled,
+  })
+}
+
 export function useOrgsQuery(enabled = true) {
   return useQuery({
     queryKey: queryKeys.orgs.list,
@@ -83,10 +97,19 @@ export function useOrgMembersQuery(orgId: string | null | undefined, enabled = t
   })
 }
 
-export function useUsersQuery(enabled = true) {
+export function useOrgBillingQuery(orgId: string | null | undefined, enabled = true) {
   return useQuery({
-    queryKey: queryKeys.users.list,
-    queryFn: () => UsersApi.list(),
+    queryKey: queryKeys.billing.org(orgId ?? ''),
+    queryFn: () => BillingApi.get(orgId ?? ''),
+    enabled: Boolean(orgId) && enabled,
+    retry: false,
+  })
+}
+
+export function useUsersQuery(enabled = true, limit = 20, offset = 0) {
+  return useQuery({
+    queryKey: queryKeys.users.list(limit, offset),
+    queryFn: () => UsersApi.list(limit, offset),
     enabled,
     retry: false,
   })

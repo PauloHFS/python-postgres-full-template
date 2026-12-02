@@ -17,6 +17,7 @@ export const testUser: UserOut = {
   is_superuser: false,
   email_verified_at: '2026-01-01T00:00:00Z',
   active_org_id: 'org-1',
+  has_password: true,
 }
 
 const always = { kind: 'always' } as const
@@ -27,10 +28,14 @@ export const adminPolicy: PolicyOut = {
   rules: [
     { resource: 'organization', action: 'list', fields: null, when: always },
     { resource: 'organization', action: 'create', fields: null, when: always },
+    { resource: 'organization', action: 'update', fields: ['name', 'slug'], when: always },
+    { resource: 'organization', action: 'delete', fields: null, when: always },
     { resource: 'membership', action: 'list', fields: null, when: always },
     { resource: 'membership', action: 'create', fields: null, when: always },
     { resource: 'membership', action: 'update', fields: ['role'], when: always },
     { resource: 'membership', action: 'delete', fields: null, when: always },
+    { resource: 'billing', action: 'read', fields: null, when: always },
+    { resource: 'billing', action: 'update', fields: null, when: always },
   ],
 }
 
@@ -50,6 +55,9 @@ export function mockSession(policy: PolicyOut, user: UserOut = testUser): void {
   vi.spyOn(ConfigApi, 'get').mockResolvedValue({
     app_name: 'App Teste',
     require_email_verification: false,
+    oauth_providers: [],
+    billing_enabled: false,
+    billing_provider: 'none',
   })
 }
 

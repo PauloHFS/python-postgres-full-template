@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router'
 
 import { AuthApi, OrgsApi, TwoFactorApi, UsersApi } from '../api/endpoints'
@@ -10,25 +11,35 @@ import {
   useTwoFactorStatusQuery,
   useUsersQuery,
 } from '../api/queries'
-import type { EnqueueEmailOut, PasskeyRegisterIn } from '../api/types'
+import type { EnqueueEmailOut, PasskeyRegisterIn, UserOut } from '../api/types'
 import { Alert } from '../components/ui/Alert'
+import { Badge } from '../components/ui/Badge'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
+import { DataTable, type DataTableColumn } from '../components/ui/DataTable'
+import { LocaleSwitcher } from '../components/ui/LocaleSwitcher'
+import { toast } from '../components/ui/Toaster'
 import { useAuth } from '../lib/auth'
 import { bytesToBase64Url } from '../lib/base64'
 import { humanizeError } from '../lib/errors'
 import { Can, usePermissions } from '../lib/permissions'
+import { useRealtimeEvents } from '../lib/realtime'
 import { toRegistrationOptions } from '../lib/webauthn'
 
 export function Dashboard() {
+  const { t } = useTranslation()
   const { user, logout, refresh: refreshAuth } = useAuth()
+  useRealtimeEvents({ enabled: Boolean(user) })
   const { can, canClass, refresh: refreshPermissions } = usePermissions()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
 
+  const USERS_PAGE_SIZE = 20
+  const [usersOffset, setUsersOffset] = useState(0)
+
   const canListUsers = canClass('list', 'user')
   const healthQuery = useHealthQuery()
   const twoFaQuery = useTwoFactorStatusQuery(Boolean(user))
-  const usersQuery = useUsersQuery(Boolean(user) && canListUsers)
+  const usersQuery = useUsersQuery(Boolean(user) && canListUsers, USERS_PAGE_SIZE, usersOffset)
   const orgsQuery = useOrgsQuery(Boolean(user))
 
   const [enqueueError, setEnqueueError] = useState<string | null>(null)
@@ -52,9 +63,12 @@ export function Dashboard() {
     onSuccess: (job) => {
       setEnqueueError(null)
       setLastJob(job)
+      toast.success(`Job #${job.job_id} enfileirado.`)
     },
     onError: (err) => {
-      setEnqueueError(humanizeError(err, 'Sua sessão expirou. Entre novamente.'))
+      const msg = humanizeError(err, 'Sua sessão expirou. Entre novamente.')
+      setEnqueueError(msg)
+      toast.error(msg)
     },
   })
 
@@ -63,11 +77,14 @@ export function Dashboard() {
     onSuccess: async () => {
       setDeleteTarget(null)
       setUsersError(null)
-      await queryClient.invalidateQueries({ queryKey: queryKeys.users.list })
+      toast.success('Usuário removido.')
+      await queryClient.invalidateQueries({ queryKey: queryKeys.users.all })
     },
     onError: (err) => {
       setDeleteTarget(null)
-      setUsersError(humanizeError(err, 'Não foi possível remover o usuário.'))
+      const msg = humanizeError(err, 'Não foi possível remover o usuário.')
+      setUsersError(msg)
+      toast.error(msg)
     },
   })
 
@@ -138,7 +155,41 @@ export function Dashboard() {
   if (!user) return null
 
   const health = healthQuery.data ?? null
-  const usersList = usersQuery.data ?? []
+  const usersPage = usersQuery.data ?? null
+  const usersList = usersPage?.items ?? []
+  const usersColumns: DataTableColumn<UserOut>[] = [
+    {
+      key: 'email',
+      header: 'E-mail',
+      render: (u) => (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-medium text-slate-800">{u.email}</span>
+          {u.is_superuser && <Badge variant="neutral">admin</Badge>}
+        </div>
+      ),
+    },
+    {
+      key: 'full_name',
+      header: 'Nome',
+      render: (u) => <span className="text-slate-600">{u.full_name ?? '—'}</span>,
+    },
+    {
+      key: 'actions',
+      header: 'Ações',
+      className: 'text-right',
+      render: (u) =>
+        can('delete', 'user', { id: u.id }) && u.id !== user.id ? (
+          <button
+            type="button"
+            onClick={() => setDeleteTarget({ id: u.id, email: u.email })}
+            disabled={deleteUserMutation.isPending}
+            className="btn-ghost min-h-8 px-2.5 py-1 text-xs text-red-600 hover:bg-red-50"
+          >
+            Remover
+          </button>
+        ) : null,
+    },
+  ]
   const orgs = orgsQuery.data ?? []
   const activeOrg =
     orgs.find((o) => o.is_active_org || o.id === user.active_org_id) ?? orgs[0] ?? null
@@ -155,12 +206,17 @@ export function Dashboard() {
     <main className="mx-auto max-w-3xl space-y-6 p-4 sm:p-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold sm:text-2xl">Dashboard</h1>
-          <p className="break-words text-sm text-slate-500">Logado como {user.email}</p>
+          <h1 className="text-xl font-semibold sm:text-2xl">{t('nav.dashboard')}</h1>
+          <p className="break-words text-sm text-slate-500">
+            {t('dashboard.loggedAs', { email: user.email })}
+          </p>
         </div>
-        <button type="button" onClick={() => void handleLogout()} className="btn-ghost">
-          Sair
-        </button>
+        <div className="flex items-center gap-2">
+          <LocaleSwitcher />
+          <button type="button" onClick={() => void handleLogout()} className="btn-ghost">
+            {t('common.logout')}
+          </button>
+        </div>
       </header>
 
       {user.email_verified_at === null && (
@@ -292,42 +348,32 @@ export function Dashboard() {
         </section>
       </Can>
 
-      {canListUsers && usersList.length > 0 && (
+      {canListUsers && (usersQuery.isPending || (usersPage && usersPage.total > 0)) && (
         <section className="card space-y-3">
           <header className="flex items-center justify-between gap-2">
             <h2 className="text-base font-semibold">Usuários cadastrados</h2>
-            <span className="text-xs text-slate-500">{usersList.length} usuário(s)</span>
+            {usersPage && (
+              <span className="text-xs text-slate-500">{usersPage.total} usuário(s)</span>
+            )}
           </header>
-          <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
-            {usersList.map((u) => (
-              <li
-                key={u.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
-              >
-                <div>
-                  <p className="font-medium text-slate-800">
-                    {u.email}{' '}
-                    {u.is_superuser && (
-                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-600">
-                        admin
-                      </span>
-                    )}
-                  </p>
-                  {u.full_name && <p className="text-xs text-slate-500">{u.full_name}</p>}
-                </div>
-                {can('delete', 'user', { id: u.id }) && u.id !== user.id && (
-                  <button
-                    type="button"
-                    onClick={() => setDeleteTarget({ id: u.id, email: u.email })}
-                    disabled={deleteUserMutation.isPending}
-                    className="btn-ghost text-xs text-red-600 hover:bg-red-50"
-                  >
-                    Remover
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
+          <DataTable
+            columns={usersColumns}
+            rows={usersList}
+            getRowKey={(u) => u.id}
+            loading={usersQuery.isPending}
+            emptyTitle="Nenhum usuário encontrado"
+            pagination={
+              usersPage
+                ? {
+                    total: usersPage.total,
+                    limit: usersPage.limit,
+                    offset: usersPage.offset,
+                    has_more: usersPage.has_more,
+                    onPageChange: setUsersOffset,
+                  }
+                : undefined
+            }
+          />
           {usersError && (
             <p role="alert" className="text-sm text-red-600">
               {usersError}

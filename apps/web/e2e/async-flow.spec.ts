@@ -17,7 +17,9 @@ test('enqueue com sucesso exibe o job id', async ({ page }) => {
   )
 
   await page.goto('/dashboard')
-  await expect(page.getByText(mockUser.email)).toBeVisible()
+  await expect(
+    page.getByText(new RegExp(`(?:Logado como|Signed in as) ${mockUser.email}`)),
+  ).toBeVisible()
 
   await page.getByRole('button', { name: /enfileirar/i }).click()
 
@@ -33,7 +35,9 @@ test('enqueue com erro mostra alerta inline em PT-BR', async ({ page }) => {
   )
 
   await page.goto('/dashboard')
-  await expect(page.getByText(mockUser.email)).toBeVisible()
+  await expect(
+    page.getByText(new RegExp(`(?:Logado como|Signed in as) ${mockUser.email}`)),
+  ).toBeVisible()
 
   await page.getByRole('button', { name: /enfileirar/i }).click()
 

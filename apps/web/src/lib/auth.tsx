@@ -67,7 +67,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         queryClient.removeQueries({ queryKey: queryKeys.orgs.list })
         queryClient.removeQueries({ queryKey: queryKeys.auth.sessions })
         queryClient.removeQueries({ queryKey: queryKeys.twofa.status })
-        queryClient.removeQueries({ queryKey: queryKeys.users.list })
+        queryClient.removeQueries({ queryKey: queryKeys.users.all })
       }
     },
     [queryClient],
@@ -81,7 +81,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     queryClient.removeQueries({ queryKey: queryKeys.orgs.list })
     queryClient.removeQueries({ queryKey: queryKeys.auth.sessions })
     queryClient.removeQueries({ queryKey: queryKeys.twofa.status })
-    queryClient.removeQueries({ queryKey: queryKeys.users.list })
+    queryClient.removeQueries({ queryKey: queryKeys.users.all })
   }, [queryClient])
 
   const loading = isPending || (isFetching && isError)

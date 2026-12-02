@@ -17,6 +17,7 @@ const SESSION_COOKIE = 'app_session'
 async function submitCredentials(page: Page, email: string, password: string): Promise<void> {
   await page.goto('/login')
   await page.getByLabel('E-mail').fill(email)
+  await page.getByRole('button', { name: /entrar com senha/i }).click()
   await page.getByLabel('Senha').fill(password)
   await page.getByRole('button', { name: /^entrar$/i }).click()
 }
@@ -93,7 +94,7 @@ test('login com 2FA real: TOTP e recovery code criam sessão', async ({
   await expectRealSession(page, context, email)
 
   // 6. Segundo cenário: logout + login + recovery code.
-  await page.getByRole('button', { name: /^sair$/i }).click()
+  await page.getByRole('button', { name: /^(?:sair|sign out)$/i }).click()
   await expect(page).toHaveURL(/\/login$/)
 
   await submitCredentials(page, email, password)

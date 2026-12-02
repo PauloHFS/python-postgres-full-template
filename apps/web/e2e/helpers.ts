@@ -66,8 +66,19 @@ export function mockUnauthenticated(page: Page): Promise<void> {
 /** Sessão autenticada: /auth/me devolve o usuário fake (libera o Dashboard). */
 export async function mockAuthenticated(page: Page): Promise<void> {
   await page.route('**/api/v1/auth/me', (route) => mockJson(route, 200, mockUser))
-  await page.route('**/api/v1/users?**', (route) => mockJson(route, 200, [mockUser]))
+  await page.route('**/api/v1/users?**', (route) =>
+    mockJson(route, 200, {
+      items: [mockUser],
+      total: 1,
+      limit: 20,
+      offset: 0,
+      has_more: false,
+    }),
+  )
   await page.route('**/api/v1/permissions/me', (route) => mockJson(route, 200, mockPolicy))
+  await page.route('**/api/v1/events/stream', (route) =>
+    route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': ok\n\n' }),
+  )
 }
 
 /** Healthz mockado para o card "Saúde do sistema" do Dashboard. */

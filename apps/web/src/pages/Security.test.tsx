@@ -23,6 +23,7 @@ describe('Security (step-up auth)', () => {
       ],
     })
     vi.spyOn(AuthApi, 'listSessions').mockResolvedValue([])
+    vi.spyOn(AuthApi, 'listIdentities').mockResolvedValue([])
   })
 
   afterEach(() => {
@@ -138,6 +139,7 @@ describe('Security (step-up auth)', () => {
       organizations: [],
       sessions: [],
       passkeys: [],
+      identities: [],
     })
     const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:lgpd')
     const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})

@@ -6,6 +6,8 @@ import { BrowserRouter } from 'react-router'
 import App from './App'
 import { queryClient } from './api/queryClient'
 import { ErrorBoundary } from './components/ErrorBoundary'
+import { Toaster } from './components/ui/Toaster'
+import './lib/i18n'
 import { initSentry } from './lib/sentry'
 import './index.css'
 
@@ -17,6 +19,7 @@ ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
       <QueryClientProvider client={queryClient}>
         <BrowserRouter>
           <App />
+          <Toaster />
         </BrowserRouter>
       </QueryClientProvider>
     </ErrorBoundary>

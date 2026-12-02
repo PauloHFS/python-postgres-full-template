@@ -119,7 +119,7 @@ async function signInAs(context: BrowserContext, email: string): Promise<void> {
 /** Registra uma passkey pela tela real (/security → "Registrar passkey"). */
 async function registerPasskeyThroughUi(page: Page): Promise<void> {
   await page.goto('/security')
-  await expect(page.getByRole('heading', { name: 'Segurança' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: /^(?:Segurança|Security)$/ })).toBeVisible()
   await page.getByRole('button', { name: 'Registrar passkey' }).click()
   await expect(page.getByRole('status')).toContainText('Passkey registrada')
   await expect(page.getByRole('alert')).toHaveCount(0)
@@ -158,10 +158,11 @@ test('registro de passkey + login por passkey cria sessão real', async ({
   // 4. Logout real pelo UI e novo login: senha → 2FA → "Usar passkey".
   await page.goto('/dashboard')
   await expect(page.getByText(email)).toBeVisible()
-  await page.getByRole('button', { name: /^sair$/i }).click()
+  await page.getByRole('button', { name: /^(?:sair|sign out)$/i }).click()
   await expect(page).toHaveURL(/\/login$/)
 
   await page.getByLabel('E-mail').fill(email)
+  await page.getByRole('button', { name: /entrar com senha/i }).click()
   await page.getByLabel('Senha').fill(PASSWORD)
   await page.getByRole('button', { name: /^entrar$/i }).click()
 

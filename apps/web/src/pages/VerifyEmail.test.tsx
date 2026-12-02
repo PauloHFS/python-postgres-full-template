@@ -18,6 +18,7 @@ function renderVerify(initialEntry: string) {
     is_superuser: false,
     email_verified_at: null,
     active_org_id: 'org-1',
+    has_password: true,
   })
 
   return render(

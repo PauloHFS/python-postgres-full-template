@@ -1,16 +1,20 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router'
 
 import { OrgsApi } from '../api/endpoints'
 import { queryKeys, useOrgMembersQuery, useOrgsQuery } from '../api/queries'
 import type { MemberOut, OrgRole } from '../api/types'
+import { BillingSection } from '../components/orgs/BillingSection'
 import { Alert } from '../components/ui/Alert'
 import { Badge } from '../components/ui/Badge'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
+import { LocaleSwitcher } from '../components/ui/LocaleSwitcher'
 import { useAuth } from '../lib/auth'
 import { humanizeError } from '../lib/errors'
 import { Can, usePermissions } from '../lib/permissions'
+import { useRealtimeEvents } from '../lib/realtime'
 
 const ROLE_LABELS: Record<OrgRole, string> = {
   owner: 'Proprietário (owner)',
@@ -19,7 +23,9 @@ const ROLE_LABELS: Record<OrgRole, string> = {
 }
 
 export function Organization() {
+  const { t } = useTranslation()
   const { user, refresh: refreshAuth } = useAuth()
+  useRealtimeEvents({ enabled: Boolean(user) })
   const { can, refresh: refreshPermissions } = usePermissions()
   const queryClient = useQueryClient()
 
@@ -33,11 +39,19 @@ export function Organization() {
 
   const [newName, setNewName] = useState('')
   const [newSlug, setNewSlug] = useState('')
+  const [editName, setEditName] = useState('')
+  const [editSlug, setEditSlug] = useState('')
   const [inviteEmail, setInviteEmail] = useState('')
   const [inviteRole, setInviteRole] = useState<OrgRole>('member')
   const [feedback, setFeedback] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [removeTarget, setRemoveTarget] = useState<MemberOut | null>(null)
+  const [confirmDeleteOrg, setConfirmDeleteOrg] = useState(false)
+
+  useEffect(() => {
+    setEditName(activeOrg?.name ?? '')
+    setEditSlug(activeOrg?.slug ?? '')
+  }, [activeOrg?.name, activeOrg?.slug])
 
   async function syncOrgState() {
     await Promise.all([
@@ -81,19 +95,51 @@ export function Organization() {
     },
   })
 
-  const addMemberMutation = useMutation({
+  const updateOrgMutation = useMutation({
     mutationFn: (orgId: string) =>
-      OrgsApi.addMember(orgId, { email: inviteEmail.trim(), role: inviteRole }),
-    onSuccess: async (added) => {
-      setInviteEmail('')
-      setInviteRole('member')
+      OrgsApi.update(orgId, {
+        name: editName.trim() || undefined,
+        slug: editSlug.trim() || undefined,
+      }),
+    onSuccess: async (updated) => {
       setErrorMsg(null)
-      setFeedback(`Membro ${added.email} adicionado.`)
-      await queryClient.invalidateQueries({ queryKey: ['orgs', 'members'] })
+      setFeedback(`Organização "${updated.name}" atualizada.`)
+      await syncOrgState()
     },
     onError: (err) => {
       setFeedback(null)
-      setErrorMsg(humanizeError(err, 'Não foi possível adicionar o membro.'))
+      setErrorMsg(humanizeError(err, 'Não foi possível atualizar a organização.'))
+    },
+  })
+
+  const deleteOrgMutation = useMutation({
+    mutationFn: (orgId: string) => OrgsApi.delete(orgId),
+    onSuccess: async () => {
+      setConfirmDeleteOrg(false)
+      setErrorMsg(null)
+      setFeedback('Organização excluída.')
+      await syncOrgState()
+    },
+    onError: (err) => {
+      setConfirmDeleteOrg(false)
+      setFeedback(null)
+      setErrorMsg(humanizeError(err, 'Não foi possível excluir a organização.'))
+    },
+  })
+
+  const inviteMemberMutation = useMutation({
+    mutationFn: (orgId: string) =>
+      OrgsApi.inviteMember(orgId, { email: inviteEmail.trim(), role: inviteRole }),
+    onSuccess: () => {
+      const targetEmail = inviteEmail.trim()
+      setInviteEmail('')
+      setInviteRole('member')
+      setErrorMsg(null)
+      setFeedback(`Convite enviado para ${targetEmail}.`)
+    },
+    onError: (err) => {
+      setFeedback(null)
+      setErrorMsg(humanizeError(err, 'Não foi possível enviar o convite.'))
     },
   })
 
@@ -137,24 +183,32 @@ export function Organization() {
     createMutation.mutate()
   }
 
-  function handleAddMember(e: FormEvent) {
+  function handleUpdateOrg(e: FormEvent) {
     e.preventDefault()
-    if (!activeOrg || !inviteEmail.trim() || addMemberMutation.isPending) return
-    addMemberMutation.mutate(activeOrg.id)
+    if (!activeOrg || updateOrgMutation.isPending) return
+    if (!editName.trim() && !editSlug.trim()) return
+    updateOrgMutation.mutate(activeOrg.id)
+  }
+
+  function handleInviteMember(e: FormEvent) {
+    e.preventDefault()
+    if (!activeOrg || !inviteEmail.trim() || inviteMemberMutation.isPending) return
+    inviteMemberMutation.mutate(activeOrg.id)
   }
 
   return (
     <main className="mx-auto max-w-3xl space-y-6 p-4 sm:p-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold sm:text-2xl">Organizações</h1>
-          <p className="text-sm text-slate-500">
-            Gerencie workspaces, troque o contexto ativo e administre membros.
-          </p>
+          <h1 className="text-xl font-semibold sm:text-2xl">{t('organization.title')}</h1>
+          <p className="text-sm text-slate-500">{t('organization.subtitle')}</p>
         </div>
-        <Link to="/dashboard" className="btn-ghost">
-          ← Dashboard
-        </Link>
+        <div className="flex items-center gap-2">
+          <LocaleSwitcher />
+          <Link to="/dashboard" className="btn-ghost">
+            {t('common.backToDashboard')}
+          </Link>
+        </div>
       </header>
 
       {feedback && <Alert variant="success">{feedback}</Alert>}
@@ -254,6 +308,67 @@ export function Organization() {
       </section>
 
       {activeOrg && (
+        <Can action="update" resource="organization" entity={{ org_id: activeOrg.id }}>
+          <section className="card space-y-4">
+            <header className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold">Configurações — {activeOrg.name}</h2>
+              <Can action="delete" resource="organization" entity={{ org_id: activeOrg.id }}>
+                <button
+                  type="button"
+                  disabled={deleteOrgMutation.isPending}
+                  onClick={() => setConfirmDeleteOrg(true)}
+                  className="btn-ghost text-xs text-red-600 hover:bg-red-50"
+                >
+                  Excluir organização
+                </button>
+              </Can>
+            </header>
+            <form onSubmit={handleUpdateOrg} className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="edit-org-name" className="block text-sm text-slate-700">
+                  Nome da organização
+                </label>
+                <input
+                  id="edit-org-name"
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={120}
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="input mt-1"
+                />
+              </div>
+              <div>
+                <label htmlFor="edit-org-slug" className="block text-sm text-slate-700">
+                  Slug da organização
+                </label>
+                <input
+                  id="edit-org-slug"
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={60}
+                  value={editSlug}
+                  onChange={(e) => setEditSlug(e.target.value)}
+                  className="input mt-1"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <button
+                  type="submit"
+                  disabled={updateOrgMutation.isPending || (!editName.trim() && !editSlug.trim())}
+                  className="btn-primary w-full sm:w-auto"
+                >
+                  {updateOrgMutation.isPending ? 'Salvando…' : 'Salvar alterações'}
+                </button>
+              </div>
+            </form>
+          </section>
+        </Can>
+      )}
+
+      {activeOrg && (
         <section className="card space-y-4">
           <header className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -272,12 +387,17 @@ export function Organization() {
           ) : (
             <ul className="divide-y divide-slate-200 rounded-md border border-slate-200">
               {members.map((m) => {
+                const isOwnerActor = activeOrg.role === 'owner'
                 const canUpdateRole =
-                  can('update', 'membership', { org_id: activeOrg.id, user_id: m.user_id }) &&
-                  m.user_id !== user.id
+                  can('update', 'membership', {
+                    org_id: activeOrg.id,
+                    user_id: m.user_id,
+                    role: m.role,
+                  }) && m.user_id !== user.id
                 const canDeleteMember = can('delete', 'membership', {
                   org_id: activeOrg.id,
                   user_id: m.user_id,
+                  role: m.role,
                 })
                 return (
                   <li
@@ -305,7 +425,7 @@ export function Organization() {
                           }
                           className="input py-1 text-xs"
                         >
-                          <option value="owner">owner</option>
+                          {isOwnerActor && <option value="owner">owner</option>}
                           <option value="admin">admin</option>
                           <option value="member">member</option>
                         </select>
@@ -331,12 +451,12 @@ export function Organization() {
 
           <Can action="create" resource="membership" entity={{ org_id: activeOrg.id }}>
             <form
-              onSubmit={handleAddMember}
+              onSubmit={handleInviteMember}
               className="flex flex-col gap-2 border-t border-slate-200 pt-4 sm:flex-row sm:items-end"
             >
               <div className="flex-1">
                 <label htmlFor="member-email" className="block text-sm text-slate-700">
-                  E-mail de usuário já cadastrado
+                  E-mail do convidado
                 </label>
                 <input
                   id="member-email"
@@ -360,20 +480,40 @@ export function Organization() {
                 >
                   <option value="member">member</option>
                   <option value="admin">admin</option>
-                  <option value="owner">owner</option>
+                  {activeOrg.role === 'owner' && <option value="owner">owner</option>}
                 </select>
               </div>
               <button
                 type="submit"
-                disabled={addMemberMutation.isPending || !inviteEmail.trim()}
+                disabled={inviteMemberMutation.isPending || !inviteEmail.trim()}
                 className="btn-primary w-full sm:w-auto"
               >
-                {addMemberMutation.isPending ? 'Adicionando…' : 'Adicionar membro'}
+                {inviteMemberMutation.isPending ? 'Enviando…' : 'Enviar convite'}
               </button>
             </form>
           </Can>
         </section>
       )}
+
+      {activeOrg && (
+        <Can action="read" resource="billing" entity={{ org_id: activeOrg.id }}>
+          <BillingSection orgId={activeOrg.id} orgName={activeOrg.name} />
+        </Can>
+      )}
+
+      <ConfirmDialog
+        open={confirmDeleteOrg}
+        title="Excluir organização"
+        description={`Excluir permanentemente "${activeOrg?.name ?? ''}" e todos os vínculos de membros?`}
+        confirmLabel="Excluir"
+        destructive
+        loading={deleteOrgMutation.isPending}
+        onCancel={() => setConfirmDeleteOrg(false)}
+        onConfirm={() => {
+          if (!activeOrg) return
+          deleteOrgMutation.mutate(activeOrg.id)
+        }}
+      />
 
       <ConfirmDialog
         open={removeTarget !== null}
