@@ -280,8 +280,16 @@ if [[ "$DRY_RUN" -eq 0 && "$NO_LOCK" -eq 0 ]]; then
   fi
 
   if command -v just >/dev/null 2>&1 && [[ -f "$TARGET_DIR/justfile" ]]; then
-    echo "[run] just web-types && just check-schema"
-    (cd "$TARGET_DIR" && just web-types && just check-schema)
+    if [[ ! -x "$TARGET_DIR/apps/web/node_modules/.bin/openapi-typescript" ]] && command -v npm >/dev/null 2>&1; then
+      echo "[run] npm ci (apps/web)"
+      (cd "$TARGET_DIR/apps/web" && npm ci)
+    fi
+    if [[ -x "$TARGET_DIR/apps/web/node_modules/.bin/openapi-typescript" ]]; then
+      echo "[run] just web-types && just check-schema"
+      (cd "$TARGET_DIR" && just web-types && just check-schema)
+    else
+      echo "[skip] just web-types && just check-schema (openapi-typescript ausente; rode: just web-install && just web-types)"
+    fi
   fi
 fi
 
