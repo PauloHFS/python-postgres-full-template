@@ -170,18 +170,17 @@ class S3SigV4Storage:
         now: datetime | None = None,
     ) -> tuple[str, dict[str, str]]:
         """Gera URL assinada para `PUT` direto do cliente ao S3/R2."""
-        client_headers: dict[str, str] = {"Content-Type": content_type}
-        signed_headers = dict(client_headers)
+        headers: dict[str, str] = {"Content-Type": content_type}
         if content_length is not None:
-            signed_headers["Content-Length"] = str(content_length)
+            headers["Content-Length"] = str(content_length)
         url = self._presign(
             "PUT",
             object_key,
             expires_s=expires_s,
-            signed_headers=signed_headers,
+            signed_headers=headers,
             now=now,
         )
-        return url, client_headers
+        return url, headers
 
     def presign_get(
         self,

@@ -136,7 +136,6 @@ async def presign_file_upload(
     upload_url, upload_headers = storage.presign_put(
         object_key,
         content_type=norm_type,
-        content_length=size_bytes,
         expires_s=ttl,
     )
     await session.commit()
