@@ -127,7 +127,7 @@ export function Login() {
       return
     }
     setUser(response.user)
-    navigate(from, { replace: true })
+    void navigate(from, { replace: true })
   }
 
   async function onSubmitCreds(values: CredFormValues) {
@@ -188,7 +188,7 @@ export function Login() {
       await TwoFactorApi.totpVerify(pending.token, values.code)
       const me = await AuthApi.me()
       setUser(me)
-      navigate(from, { replace: true })
+      void navigate(from, { replace: true })
     } catch (err) {
       setSubmitError(humanizeError(err, 'Código inválido ou expirado.'))
       codeForm.reset({ code: '' })
@@ -238,7 +238,7 @@ export function Login() {
       saveLastMethod('passkey')
       const me = await AuthApi.me()
       setUser(me)
-      navigate(from, { replace: true })
+      void navigate(from, { replace: true })
     } catch (err) {
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
         setSubmitError('Autenticação cancelada pelo usuário.')

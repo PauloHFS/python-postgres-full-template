@@ -128,9 +128,10 @@ def blind_index(
 
 def blind_index_candidates(
     value: str, *, purpose: str = "blind-index", normalize: bool = True
-) -> tuple[str, ...]:
+) -> list[str]:
     """Retorna os blind indexes da chave atual e da anterior (quando em rotação)."""
     current = blind_index(value, purpose=purpose, normalize=normalize)
+    candidates = [current]
     if settings.secret_key_previous:
         prev = blind_index(
             value,
@@ -139,5 +140,5 @@ def blind_index_candidates(
             secret=settings.secret_key_previous,
         )
         if prev != current:
-            return (current, prev)
-    return (current,)
+            candidates.append(prev)
+    return candidates

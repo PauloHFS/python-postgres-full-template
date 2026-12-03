@@ -88,7 +88,10 @@ app.add_middleware(TraceIdMiddleware)
 setup_sentry()
 setup_observability(app)
 
-# CORS:宽松 para dev do Vite; em prod o front é mesmo host.
+app.add_middleware(CsrfOriginMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
+# CORSMiddleware entra por último (LIFO no Starlette -> executa primeiro) para
+# que respostas de erro dos middlewares internos também recebam headers CORS.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.web_origin] if not settings.is_prod else [],
@@ -97,8 +100,6 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["X-Trace-Id"],
 )
-app.add_middleware(CsrfOriginMiddleware)
-app.add_middleware(SecurityHeadersMiddleware)
 
 
 app.include_router(api_router, prefix="/api/v1")
