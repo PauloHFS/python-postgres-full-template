@@ -343,7 +343,8 @@ def setup_observability(app: FastAPI) -> TracerProvider | None:
     from app.db.session import engine
 
     # skip_dep_check=True: opentelemetry-instrumentation-sqlalchemy 0.66b2 declara <2.1.0,
-    # mas SQLAlchemy 2.1.x é compatível (PR #5120). Remover após upgrade do pacote.
+    # mas SQLAlchemy 2.1.x é compatível (https://github.com/open-telemetry/opentelemetry-python-contrib/pull/5120).
+    # Remover após upgrade do pacote.
     SQLAlchemyInstrumentor().instrument(engine=engine.sync_engine, skip_dep_check=True)
 
     from app.core.logging import get_logger
