@@ -114,6 +114,23 @@ services:
       - "127.0.0.1:1025:1025"   # SMTP
       - "127.0.0.1:8025:8025"   # Web UI
 
+  # ---- RustFS (S3-compatível estilo MinIO para dev) -----------------------
+  minio:
+    image: rustfs/rustfs:latest
+    profiles: ["dev"]
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY_ID:-minioadmin}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CORS_ALLOWED_ORIGINS: "*"
+    ports:
+      - "127.0.0.1:9000:9000"   # S3 API
+      - "127.0.0.1:9001:9001"   # Web Console
+    volumes:
+      - minio_data:/data
+
   # ---- Migrations one-shot: roda uma vez e sai ----------------------------
   # api e worker dependem de `service_completed_successfully`, então o
   # `alembic upgrade head` acontece uma única vez (sem corrida entre eles).
@@ -193,3 +210,4 @@ services:
 
 volumes:
   pgdata:
+  minio_data:

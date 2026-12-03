@@ -1,0 +1,4 @@
+[pr_code_suggestions]
+extra_instructions = """
+Nao sugira alteracoes de schema ou valores em arquivos validados por ferramentas oficiais (como .github/dependabot.yml, renovate.json, tsconfig.json e workflows do GitHub Actions), a menos que haja erro de sintaxe YAML/JSON evidente.
+"""

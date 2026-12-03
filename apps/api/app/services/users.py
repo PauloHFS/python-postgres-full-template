@@ -8,6 +8,7 @@ camada decide permissão.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any, cast
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -326,13 +327,81 @@ async def export_user_data(
     """Exporta os dados pessoais do titular (Art. 18, II e V da LGPD)."""
     authorize(actor, Action.READ, Resource.USER, {"id": user_id})
 
-    profile_row = (
+    row = (
         (
             await session.execute(
                 text(
                     """
                     SELECT u.id, p.email, p.full_name, u.is_active,
-                           u.email_verified_at, u.totp_enabled, u.created_at
+                           u.email_verified_at, u.totp_enabled, u.created_at,
+                           COALESCE(
+                               (
+                                   SELECT jsonb_agg(
+                                       jsonb_build_object(
+                                           'org_id', o.id,
+                                           'name', o.name,
+                                           'slug', o.slug::text,
+                                           'role', m.role,
+                                           'joined_at', m.created_at
+                                       )
+                                       ORDER BY m.created_at ASC
+                                   )
+                                   FROM memberships m
+                                   JOIN organizations o ON o.id = m.org_id
+                                  WHERE m.user_id = u.id
+                               ),
+                               '[]'::jsonb
+                           ) AS orgs_json,
+                           COALESCE(
+                               (
+                                   SELECT jsonb_agg(
+                                       jsonb_build_object(
+                                           'id', s.id,
+                                           'user_agent', s.user_agent,
+                                           'ip', host(s.ip),
+                                           'created_at', s.created_at,
+                                           'last_seen', s.last_seen,
+                                           'expires_at', s.expires_at
+                                       )
+                                       ORDER BY s.last_seen DESC
+                                   )
+                                   FROM sessions s
+                                  WHERE s.user_id = u.id AND s.expires_at > now()
+                               ),
+                               '[]'::jsonb
+                           ) AS sessions_json,
+                           COALESCE(
+                               (
+                                   SELECT jsonb_agg(
+                                       jsonb_build_object(
+                                           'id', pk.id,
+                                           'name', pk.name,
+                                           'created_at', pk.created_at,
+                                           'last_used_at', pk.last_used_at
+                                       )
+                                       ORDER BY pk.created_at DESC
+                                   )
+                                   FROM user_passkeys pk
+                                  WHERE pk.user_id = u.id
+                               ),
+                               '[]'::jsonb
+                           ) AS passkeys_json,
+                           COALESCE(
+                               (
+                                   SELECT jsonb_agg(
+                                       jsonb_build_object(
+                                           'id', ui.id,
+                                           'provider', ui.provider,
+                                           'created_at', ui.created_at,
+                                           'last_login_at', ui.last_login_at
+                                       )
+                                       ORDER BY ui.created_at ASC
+                                   )
+                                   FROM user_identities ui
+                                  WHERE ui.user_id = u.id
+                               ),
+                               '[]'::jsonb
+                           ) AS identities_json
                       FROM users u
                       JOIN user_pii p ON p.user_id = u.id
                      WHERE u.id = :uid
@@ -345,79 +414,8 @@ async def export_user_data(
         .mappings()
         .first()
     )
-    if profile_row is None:
+    if row is None:
         raise NotFoundError("user")
-
-    org_rows = (
-        (
-            await session.execute(
-                text(
-                    """
-                    SELECT o.id AS org_id, o.name, o.slug, m.role, m.created_at AS joined_at
-                      FROM memberships m
-                      JOIN organizations o ON o.id = m.org_id
-                     WHERE m.user_id = :uid
-                     ORDER BY m.created_at ASC
-                    """
-                ),
-                {"uid": user_id},
-            )
-        )
-        .mappings()
-        .all()
-    )
-    session_rows = (
-        (
-            await session.execute(
-                text(
-                    """
-                    SELECT id, user_agent, host(ip) AS ip, created_at, last_seen, expires_at
-                      FROM sessions
-                     WHERE user_id = :uid
-                       AND expires_at > now()
-                     ORDER BY last_seen DESC
-                    """
-                ),
-                {"uid": user_id},
-            )
-        )
-        .mappings()
-        .all()
-    )
-    passkey_rows = (
-        (
-            await session.execute(
-                text(
-                    """
-                    SELECT id, name, created_at, last_used_at
-                      FROM user_passkeys
-                     WHERE user_id = :uid
-                     ORDER BY created_at DESC
-                    """
-                ),
-                {"uid": user_id},
-            )
-        )
-        .mappings()
-        .all()
-    )
-    identity_rows = (
-        (
-            await session.execute(
-                text(
-                    """
-                    SELECT id, provider, created_at, last_login_at
-                      FROM user_identities
-                     WHERE user_id = :uid
-                     ORDER BY created_at ASC
-                    """
-                ),
-                {"uid": user_id},
-            )
-        )
-        .mappings()
-        .all()
-    )
 
     await record_audit(
         session,
@@ -428,54 +426,24 @@ async def export_user_data(
     )
     await session.commit()
 
+    org_rows = cast(list[dict[str, Any]], row["orgs_json"] or [])
+    session_rows = cast(list[dict[str, Any]], row["sessions_json"] or [])
+    passkey_rows = cast(list[dict[str, Any]], row["passkeys_json"] or [])
+    identity_rows = cast(list[dict[str, Any]], row["identities_json"] or [])
+
     return UserDataExportOut(
         exported_at=datetime.now(UTC),
         profile=UserExportProfileOut(
-            id=profile_row["id"],
-            email=str(profile_row["email"]),
-            full_name=profile_row["full_name"],
-            is_active=profile_row["is_active"],
-            email_verified_at=profile_row["email_verified_at"],
-            totp_enabled=profile_row["totp_enabled"],
-            created_at=profile_row["created_at"],
+            id=row["id"],
+            email=str(row["email"]),
+            full_name=row["full_name"],
+            is_active=row["is_active"],
+            email_verified_at=row["email_verified_at"],
+            totp_enabled=row["totp_enabled"],
+            created_at=row["created_at"],
         ),
-        organizations=[
-            UserExportOrgOut(
-                org_id=r["org_id"],
-                name=r["name"],
-                slug=str(r["slug"]),
-                role=r["role"],
-                joined_at=r["joined_at"],
-            )
-            for r in org_rows
-        ],
-        sessions=[
-            UserExportSessionOut(
-                id=r["id"],
-                user_agent=r["user_agent"],
-                ip=r["ip"],
-                created_at=r["created_at"],
-                last_seen=r["last_seen"],
-                expires_at=r["expires_at"],
-            )
-            for r in session_rows
-        ],
-        passkeys=[
-            UserExportPasskeyOut(
-                id=r["id"],
-                name=r["name"],
-                created_at=r["created_at"],
-                last_used_at=r["last_used_at"],
-            )
-            for r in passkey_rows
-        ],
-        identities=[
-            UserExportIdentityOut(
-                id=r["id"],
-                provider=r["provider"],
-                created_at=r["created_at"],
-                last_login_at=r["last_login_at"],
-            )
-            for r in identity_rows
-        ],
+        organizations=[UserExportOrgOut.model_validate(r) for r in org_rows],
+        sessions=[UserExportSessionOut.model_validate(r) for r in session_rows],
+        passkeys=[UserExportPasskeyOut.model_validate(r) for r in passkey_rows],
+        identities=[UserExportIdentityOut.model_validate(r) for r in identity_rows],
     )

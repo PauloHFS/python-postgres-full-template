@@ -4,11 +4,13 @@ import asyncio
 import hashlib
 import time
 from typing import Any
+from urllib.parse import quote
 
 import pyotp
 import pytest
 
 from app.core import totp as totp_mod
+from app.core.config import settings
 
 
 def test_generate_secret_has_correct_length():
@@ -33,7 +35,7 @@ def test_provisioning_uri_is_otpauth():
     uri = totp_mod.provisioning_uri("SECRET", "user@example.com")
     assert uri.startswith("otpauth://totp/")
     assert "user%40example.com" in uri or "user@example.com" in uri
-    assert "Python%20Postgres%20App" in uri or "Python+Postgres+App" in uri
+    assert quote(settings.app_name) in uri
 
 
 def test_verify_totp_accepts_current_code():

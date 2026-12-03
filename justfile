@@ -22,6 +22,14 @@ init-project *args:
 up:
     docker compose up -d --build
 
+# Sobe toda a stack com serviços de dev (inclui Mailpit em :8025 e S3 local em :9000)
+up-dev:
+    docker compose --profile dev up -d --build
+
+# Sobe apenas o Mailpit (SMTP :1025 + Web UI :8025)
+mailpit:
+    docker compose --profile dev up -d mailpit
+
 # Derruba a stack (mantém volumes)
 down:
     docker compose down
