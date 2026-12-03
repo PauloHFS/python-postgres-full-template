@@ -118,7 +118,7 @@ class AsaasProvider:
     def _headers(self) -> dict[str, str]:
         return {
             "access_token": self.api_key,
-            "User-Agent": settings.app_name,
+            "User-Agent": settings.app_slug,
             "Content-Type": "application/json",
             "Accept": "application/json",
         }

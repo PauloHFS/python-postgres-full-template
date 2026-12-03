@@ -26,6 +26,14 @@ def _seed_temp_repo(tmp_path: Path) -> Path:
         dst = tmp_path / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+    agents = tmp_path / "AGENTS.md"
+    agents_text = agents.read_text(encoding="utf-8")
+    if "TEMPLATE-ONLY:START" not in agents_text:
+        agents.write_text(
+            agents_text
+            + "\n<!-- TEMPLATE-ONLY:START -->\n## 6. Modo template\n<!-- TEMPLATE-ONLY:END -->\n",
+            encoding="utf-8",
+        )
     return tmp_path
 
 
