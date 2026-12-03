@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-import pyotp
+from pyotp.totp import TOTP
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
@@ -144,5 +144,5 @@ def test_verify_totp_accepts_current_code_and_rejects_other_secret(_: int) -> No
     secret = totp.generate_secret()
     other = totp.generate_secret()
     assume(secret != other)
-    assert totp.verify_totp(secret, pyotp.TOTP(secret).now(), valid_window=0) is True
-    assert totp.verify_totp(secret, pyotp.TOTP(other).now(), valid_window=0) is False
+    assert totp.verify_totp(secret, TOTP(secret).now(), valid_window=0) is True
+    assert totp.verify_totp(secret, TOTP(other).now(), valid_window=0) is False

@@ -17,7 +17,7 @@ import secrets
 import string
 from typing import Any
 
-import pyotp
+from pyotp.totp import TOTP
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 from app.core import auth_tokens
@@ -81,14 +81,14 @@ def provisioning_uri(secret: str, account: str) -> str:
     """URI `otpauth://` que o cliente converte em QR."""
     # pyotp 2.10 tipa `**kwargs` sem anotação (Unknown), e o pyright strict
     # reprova o retorno por isso; a assinatura real continua devolvendo str.
-    return pyotp.TOTP(secret).provisioning_uri(  # pyright: ignore[reportUnknownMemberType]
+    return TOTP(secret).provisioning_uri(  # pyright: ignore[reportUnknownMemberType]
         name=account, issuer_name=settings.effective_totp_issuer
     )
 
 
 def verify_totp(secret: str, code: str, valid_window: int = 1) -> bool:
     """Compara `code` contra o TOTP atual. `valid_window=1` aceita ±30s."""
-    return pyotp.TOTP(secret).verify(code, valid_window=valid_window)
+    return TOTP(secret).verify(code, valid_window=valid_window)
 
 
 # --- Recovery codes ----------------------------------------------------------

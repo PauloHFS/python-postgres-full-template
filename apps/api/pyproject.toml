@@ -52,7 +52,7 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi==0.66b2",
     "opentelemetry-instrumentation-sqlalchemy==0.66b2",
     "opentelemetry-instrumentation-logging==0.66b2",
-    "sentry-sdk[fastapi]==3.0.1",
+    "sentry-sdk[fastapi]==2.73.0",
 ]
 
 [dependency-groups]
