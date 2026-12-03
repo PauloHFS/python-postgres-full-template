@@ -6,8 +6,8 @@ import time
 from typing import Any
 from urllib.parse import quote
 
-import pyotp
 import pytest
+from pyotp.totp import TOTP
 
 from app.core import totp as totp_mod
 from app.core.config import settings
@@ -32,7 +32,7 @@ def test_encrypt_decrypt_roundtrip():
 
 
 def test_provisioning_uri_is_otpauth():
-    uri = totp_mod.provisioning_uri("SECRET", "user@example.com")
+    uri = totp_mod.provisioning_uri(totp_mod.generate_secret(), "user@example.com")
     assert uri.startswith("otpauth://totp/")
     assert "user%40example.com" in uri or "user@example.com" in uri
     assert quote(settings.app_name) in uri
@@ -40,7 +40,7 @@ def test_provisioning_uri_is_otpauth():
 
 def test_verify_totp_accepts_current_code():
     secret = totp_mod.generate_secret()
-    code = pyotp.TOTP(secret).now()
+    code = TOTP(secret).now()
     assert totp_mod.verify_totp(secret, code) is True
 
 
@@ -53,7 +53,7 @@ def test_verify_totp_rejects_wrong_code():
 def test_verify_totp_rejects_old_code_outside_window():
     secret = totp_mod.generate_secret()
     # Gera código de 2 minutos atrás (fora da janela ±1 step)
-    old_code = pyotp.TOTP(secret).at(int(time.time()) - 120)
+    old_code = TOTP(secret).at(int(time.time()) - 120)
     assert totp_mod.verify_totp(secret, old_code, valid_window=0) is False
 
 

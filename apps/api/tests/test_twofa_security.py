@@ -14,9 +14,9 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
 
-import pyotp
 import pytest
 from fastapi import HTTPException
+from pyotp.totp import TOTP
 from starlette.requests import Request
 
 from app.api.deps import AuthenticatedUser, SessionContext
@@ -198,7 +198,7 @@ def test_totp_setup_stores_pending_without_overwriting_active_secret(
     assert committed is False
 
     # Código válido promove segredo para user_pii, limpa códigos antigos e remove pendente
-    valid_code = pyotp.TOTP(setup_out.secret).now()
+    valid_code = TOTP(setup_out.secret).now()
     confirm_out = asyncio.run(
         twofa.totp_confirm(
             twofa.TotpConfirmIn(code=valid_code),

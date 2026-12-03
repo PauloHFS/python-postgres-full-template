@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import pyotp
 import pytest
 from httpx import AsyncClient
+from pyotp.totp import TOTP
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,7 +65,7 @@ async def test_register_login_session_touch_throttle_and_logout(
 
     confirm = await api_client.post(
         "/api/v1/auth/2fa/totp/confirm",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"code": TOTP(secret).now()},
     )
     assert confirm.status_code == 200
 
