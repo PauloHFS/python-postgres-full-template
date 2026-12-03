@@ -62,10 +62,10 @@ export function Register() {
       })
       if (loginRes.user) {
         setUser(loginRes.user)
-        navigate('/dashboard', { replace: true })
+        void navigate('/dashboard', { replace: true })
         return
       }
-      navigate('/login', { replace: true })
+      void navigate('/login', { replace: true })
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setSubmitError('Este e-mail já está cadastrado.')

@@ -246,7 +246,7 @@ export function Security() {
         await UsersApi.delete(user.id)
         setStepUpAction(null)
         await logout()
-        navigate('/login', { replace: true })
+        void navigate('/login', { replace: true })
         return
       }
       setStepUpAction(null)

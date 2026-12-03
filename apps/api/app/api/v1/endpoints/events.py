@@ -57,7 +57,7 @@ async def _event_stream(
     except TooManyConnectionsError:
         yield format_sse("error", json.dumps({"detail": "too many sse connections"}))
     except asyncio.CancelledError:
-        return
+        raise
 
 
 @router.get(
