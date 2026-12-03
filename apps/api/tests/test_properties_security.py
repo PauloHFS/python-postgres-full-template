@@ -8,10 +8,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from pyotp.totp import TOTP
 import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
+from pyotp.totp import TOTP
 
 from app.core import security, totp
 from app.core.config import settings as app_settings

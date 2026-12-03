@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from pyotp.totp import TOTP
 import pytest
 from httpx import AsyncClient
+from pyotp.totp import TOTP
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 

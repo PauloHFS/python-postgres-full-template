@@ -17,8 +17,8 @@ import secrets
 import string
 from typing import Any
 
-from pyotp.totp import TOTP
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+from pyotp.totp import TOTP
 
 from app.core import auth_tokens
 from app.core.config import settings

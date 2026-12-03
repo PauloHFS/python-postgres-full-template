@@ -14,9 +14,9 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import uuid4
 
-from pyotp.totp import TOTP
 import pytest
 from fastapi import HTTPException
+from pyotp.totp import TOTP
 from starlette.requests import Request
 
 from app.api.deps import AuthenticatedUser, SessionContext

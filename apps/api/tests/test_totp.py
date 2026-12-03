@@ -6,8 +6,8 @@ import time
 from typing import Any
 from urllib.parse import quote
 
-from pyotp.totp import TOTP
 import pytest
+from pyotp.totp import TOTP
 
 from app.core import totp as totp_mod
 from app.core.config import settings
