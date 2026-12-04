@@ -20,7 +20,7 @@ Template enxuto e modular de monoprojeto (Full-stack FastAPI + React 19 + Postgr
 - **Tempo real (SSE) + i18n** via PostgreSQL `LISTEN/NOTIFY` (`GET /api/v1/events/stream`) e `i18next` (`pt-BR`/`en`) tipado
 - **Login social / OIDC (opt-in)** com Google, GitHub ou OIDC genérico via PKCE + JWKS nativo (`user_identities`)
 - **Billing B2B & Webhooks idempotentes** por organização com **Asaas API v3** (`BillingProvider` extensível, `webhook_events`, `org_subscriptions`, quotas e `Resource.BILLING`)
-- **Bootstrap de clone** via `just init-project` (`scripts/init-template.sh`) e guardrails **SAST** em `semgrep.yml`
+- **Bootstrap de clone** via `just init-project` (`scripts/init-template.sh`), guardrails **SAST** em `semgrep.yml` e análise **SonarQube** opt-in (`.github/workflows/sonarqube.yml` + `sonar-project.properties`)
 - **Banco único** PostgreSQL 18 (`postgres:18-alpine`): `citext` é a única extensão exigida pelo schema (criada pela migration); as contrib (`pg_trgm`, `unaccent`, `ltree`, `btree_gist`, `pgcrypto`) vêm na imagem oficial, e extras como PostGIS/pgvector são **opt-in por projeto** (provider ou imagem própria)
 - **Backup** automatizado para Cloudflare R2 (via `rclone`), com dump `0600`, cifra opcional e retenção local
 

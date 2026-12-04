@@ -135,3 +135,4 @@ O comando remove linhas expiradas de `kv_cache`, `sessions`, `auth_tokens`, `rat
   - `e2e`: Playwright em modo mockado
   - `sast`, `dependency-audit`, `docker` (build, boot real de `migrate` + `api` + `worker`, scan Trivy) e `restore-test`
 - **Deploy (`.github/workflows/deploy.yml`)**: build multi-arch/OCI no GHCR + SBOM SPDX + assinatura Cosign OIDC em tags `v*` ou `workflow_dispatch`.
+- **SonarQube (`.github/workflows/sonarqube.yml`)**: análise estática e cobertura (`apps/api/coverage.xml` via `pytest-cov` e `apps/web/coverage/lcov.info` via `@vitest/coverage-v8`) configurada em `sonar-project.properties`. Roda em `push` na `main` e em `pull_request` apenas quando a variável de repositório `SONAR_ENABLED` é `'true'`, exigindo os secrets `SONAR_TOKEN` e `SONAR_HOST_URL` (`sonar.projectKey` usa o nome do repositório).
