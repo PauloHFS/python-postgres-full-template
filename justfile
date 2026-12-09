@@ -91,6 +91,11 @@ lint:
 typecheck:
     cd apps/api && uv run pyright app tests
 
+# Mutation testing nos modulos criticos (mutmut). Gate: score >= min em cada alvo.
+# Roda em venv efemero (`--with`), nao entra no uv.lock.
+mutate-check min="72":
+    cd apps/api && uv run --no-sync --with mutmut==3.10.0 python ../../scripts/check_mutation.py --fresh --min-score {{min}}
+
 # SAST de seguranca (bandit)
 bandit:
     cd apps/api && uv run bandit -r app --severity-level medium
