@@ -44,8 +44,38 @@ from app.core.observability import (
     extract_trace_context,
     inject_trace_context,
 )
+from app.jobs.log_redaction import (
+    format_sanitized_call_string,
+    install_procrastinate_log_filters,
+    sanitize_procrastinate_job_context,
+)
 
 log = get_logger("jobs")
+
+
+def install_procrastinate_log_redaction() -> None:
+    """Impede o Procrastinate de formatar ou logar kwargs sensíveis em claro."""
+    install_procrastinate_log_filters()
+
+    job_cls = cast(Any, Job)
+    if getattr(job_cls, "_lgpd_log_redaction_installed", False):
+        return
+
+    original_log_context = Job.log_context
+
+    def _safe_call_string(self: Job) -> str:
+        return format_sanitized_call_string(self.task_name, self.id, self.task_kwargs)
+
+    def _safe_log_context(self: Job) -> dict[str, Any]:
+        context = cast(dict[str, Any], original_log_context(self))
+        return sanitize_procrastinate_job_context(context)
+
+    job_cls.call_string = property(_safe_call_string)
+    job_cls.log_context = _safe_log_context
+    job_cls._lgpd_log_redaction_installed = True
+
+
+install_procrastinate_log_redaction()
 
 app = procrastinate.App(
     connector=procrastinate.PsycopgConnector(
