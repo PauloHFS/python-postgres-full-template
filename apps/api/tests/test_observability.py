@@ -368,12 +368,14 @@ def test_setup_observability_installs_single_structlog_safe_handler(
     monkeypatch.setattr(OTLPLogExporter, "export", _const_export(LogRecordExportResult.SUCCESS))
 
     test_app = FastAPI()
+    root = logging.getLogger()
+    handlers_before = list(root.handlers)
     try:
         provider = setup_observability(test_app)
         assert provider is not None
         get_logger("test.setup_observability").info("log limpo", user_id=42)
 
-        otel_handlers = [h for h in logging.getLogger().handlers if isinstance(h, LoggingHandler)]
+        otel_handlers = [h for h in root.handlers if isinstance(h, LoggingHandler)]
         assert len(otel_handlers) == 1
         assert type(otel_handlers[0]).__name__ == "_StructlogSafeLoggingHandler"
     finally:
@@ -381,6 +383,9 @@ def test_setup_observability_installs_single_structlog_safe_handler(
         SQLAlchemyInstrumentor().uninstrument(engine=engine.sync_engine)
         LoggingInstrumentor().uninstrument()
         shutdown_tracing()
+        # `setup_logs()` troca os handlers do root; restaurá-los evita que os testes
+        # seguintes exportem logs para o endpoint OTLP instalado pelo monkeypatch.
+        root.handlers = handlers_before
 
     stderr = capsys.readouterr().err
     assert "Invalid type" not in stderr
