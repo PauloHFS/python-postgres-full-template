@@ -338,7 +338,14 @@ def setup_observability(app: FastAPI) -> TracerProvider | None:
     from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 
     FastAPIInstrumentor.instrument_app(app, excluded_urls="api/v1/livez,api/v1/healthz")
-    LoggingInstrumentor().instrument(set_logging_format=False)
+    # `setup_logs()` já instalou o `_StructlogSafeLoggingHandler`. Sem
+    # `enable_log_auto_instrumentation=False` o OTel anexa ao root logger um
+    # segundo `LoggingHandler` cru, que vaza `_logger` (objeto não serializável)
+    # e dispara recursão de logging dentro do SDK.
+    LoggingInstrumentor().instrument(
+        set_logging_format=False,
+        enable_log_auto_instrumentation=False,
+    )
 
     from app.db.session import engine
 
