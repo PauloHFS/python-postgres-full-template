@@ -10,6 +10,7 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from procrastinate.jobs import Job, Status
 
+from app.core.log_redaction import redact_app_value
 from app.core.logging import redact_pii, sanitize_log_attributes
 from app.jobs.log_redaction import (
     ProcrastinateLogRedactionFilter,
@@ -476,3 +477,14 @@ def test_isolated_procrastinate_child_logger_always_redacts_before_dispatch(
     rec = handler.records[0]
     assert stripped not in rec.getMessage()
     assert rec.__dict__[key] == "[REDACTED]"
+
+
+def test_arbitrary_object_fails_closed_instead_of_being_stringified() -> None:
+    """Objeto com PII no `repr` não pode chegar ao formatter como texto."""
+
+    class _Sensitive:
+        def __repr__(self) -> str:
+            return "<Sensitive user=maria@example.com token=sk_live_0123456789>"
+
+    assert redact_app_value(_Sensitive()) == "[REDACTED]"
+    assert redact_app_value({"obj": _Sensitive()}) == {"obj": "[REDACTED]"}

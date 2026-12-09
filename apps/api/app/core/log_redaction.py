@@ -260,4 +260,6 @@ def redact_app_value(value: Any) -> Any:
         return redact_free_text(value)
     if isinstance(value, bytes):
         return _redact_app_bytes(value)
-    return value
+    # Objeto de tipo arbitrario pode expor PII/segredo no `repr`/`str`, e o formatter
+    # o converte em texto depois desta funcao — sem fronteira fechada, falha fechado.
+    return REDACTED
