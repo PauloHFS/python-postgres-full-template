@@ -124,7 +124,8 @@ _PHONE_E164_RE = re.compile(r"(?<!\w)\+\d{10,15}\b")
 _CPF_FORMATTED_RE = re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")
 _FREE_TEXT_OTP_RE = re.compile(r"(?<![A-Za-z0-9_.\-\[:/])\d{4,8}(?![A-Za-z0-9_.\-\]:/])")
 _FREE_TEXT_KV_RE = re.compile(
-    r"(?i)\b("
+    r"(?i)(?<![A-Za-z0-9])("
+    r"[A-Za-z0-9_]*?secret|[A-Za-z0-9_]*?password|"
     r"password|secret|token|access_?token|refresh_?token|reset_?token|"
     r"pending_?token|otp|passcode|api_?key|access_?key|secret_?key|"
     r"private_?key|authorization|cookie|email|phone|phone_?number|cpf|cnpj"

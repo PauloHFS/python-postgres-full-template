@@ -6,11 +6,12 @@ import logging
 import string
 from typing import Any, cast
 
+import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from procrastinate.jobs import Job, Status
 
-from app.core.log_redaction import redact_app_value
+from app.core.log_redaction import redact_app_value, redact_free_text
 from app.core.logging import redact_pii, sanitize_log_attributes
 from app.jobs.log_redaction import (
     ProcrastinateLogRedactionFilter,
@@ -488,3 +489,21 @@ def test_arbitrary_object_fails_closed_instead_of_being_stringified() -> None:
 
     assert redact_app_value(_Sensitive()) == "[REDACTED]"
     assert redact_app_value({"obj": _Sensitive()}) == {"obj": "[REDACTED]"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "client_secret=abc123",
+        "CLIENT_SECRET=abc123",
+        "client_secret:'abc123'",
+        "db_password=hunter2",
+        "x-password=zzz",
+        "refresh_token=xyz",
+    ],
+)
+def test_composite_secret_keys_are_redacted_in_free_text(text: str) -> None:
+    """`\b` antes de `secret` não casa em `client_secret` (`t` e `_` são word chars)."""
+    assert "[REDACTED]" in redact_free_text(text)
+    assert "abc123" not in redact_free_text(text)
+    assert "hunter2" not in redact_free_text(text)
