@@ -89,7 +89,7 @@ filterwarnings = [
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-extend-exclude = [".venv", "migrations/versions"]
+extend-exclude = [".venv", "migrations/versions", "mutants"]
 
 [tool.ruff.lint]
 # E/W: pycodestyle, F: pyflakes, I: isort, B: bugbear, UP: pyupgrade, SIM: simplify
@@ -116,7 +116,31 @@ ignore = [
 [tool.ruff.lint.isort]
 known-first-party = ["app"]
 
+# ---- Mutmut (mutation testing pontual nos modulos criticos) ----
+# Executado de forma efemera (`uv run --no-sync --with mutmut==3.10.0`), sem entrar
+# no uv.lock. O gate real e `scripts/check_mutation.py`, que le `only_mutate` daqui.
+[tool.mutmut]
+source_paths = ["app"]
+only_mutate = [
+    "app/core/crypto.py",
+    "app/core/log_redaction.py",
+    "app/core/totp.py",
+    "app/jobs/log_redaction.py",
+    "app/permissions/conditions.py",
+    "app/permissions/engine.py",
+]
+also_copy = ["tests"]
+pytest_add_cli_args_test_selection = [
+    "tests/test_crypto.py",
+    "tests/test_lgpd_hygiene.py",
+    "tests/test_observability.py",
+    "tests/test_permissions.py",
+    "tests/test_properties_logging.py",
+    "tests/test_properties_security.py",
+    "tests/test_totp.py",
+    "tests/test_twofa_security.py",
+]
+
 # ---- Pyright ----
-# Config em pyrightconfig.json (typed, fora do pyproject).
 # Modo "strict" em app e tests; sem lista de exclusões. A única relaxação é
 # reportMissingTypeStubs=warning (libs de terceiro sem stubs).

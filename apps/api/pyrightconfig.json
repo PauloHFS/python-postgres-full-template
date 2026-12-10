@@ -1,6 +1,6 @@
 {
   "include": ["app", "tests"],
-  "exclude": ["**/__pycache__", ".venv", "migrations/versions"],
+  "exclude": ["**/__pycache__", ".venv", "migrations/versions", "mutants"],
 
   "pythonVersion": "3.13",
   "typeCheckingMode": "strict",
