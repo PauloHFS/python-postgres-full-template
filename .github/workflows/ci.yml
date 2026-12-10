@@ -125,6 +125,33 @@ jobs:
       - name: Semgrep (regras locais, offline)
         run: uvx semgrep@1.182.1 scan --config semgrep.yml --error apps/api/app apps/web/src apps/web/e2e
 
+  mutation:
+    name: mutation testing (mutmut nos modulos criticos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: "0.13.5"
+          enable-cache: true
+
+      - name: Install deps
+        run: uv sync --locked
+
+      - name: Mutation testing (mutmut)
+        run: uv run --no-sync --with mutmut==3.10.0 python ../../scripts/check_mutation.py --fresh --min-score 72
+
   frontend:
     name: frontend (lint + typecheck + test + build + audit)
     runs-on: ubuntu-latest
