@@ -136,6 +136,15 @@ class RealtimeBroker:
     def subscriber_count(self) -> int:
         return len(self._subscribers)
 
+    @property
+    def is_stopping(self) -> bool:
+        """`True` quando o broker já recebeu sinal de shutdown."""
+        return self._stop_event.is_set()
+
+    async def wait_stop(self) -> None:
+        """Aguarda o sinal de shutdown; usado pelos streams SSE para encerrar sem esperar heartbeat."""
+        await self._stop_event.wait()
+
     def publish_local(self, event: RealtimeEvent) -> int:
         """Entrega um evento diretamente aos assinantes compatíveis deste processo."""
         delivered = 0

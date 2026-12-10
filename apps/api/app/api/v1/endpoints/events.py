@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from typing import Annotated
@@ -46,18 +47,37 @@ async def _event_stream(
                     }
                 ),
             )
-            while True:
+            while not realtime_broker.is_stopping:
                 if await request.is_disconnected():
                     break
+                get_task = asyncio.create_task(queue.get())
+                stop_task = asyncio.create_task(realtime_broker.wait_stop())
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=float(heartbeat_s))
-                    yield format_sse(event.type, event.to_json())
-                except TimeoutError:
-                    yield ": ping\n\n"
+                    done, pending = await asyncio.wait(
+                        {get_task, stop_task},
+                        timeout=float(heartbeat_s),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+                    if stop_task in done:
+                        break
+                    if get_task in done:
+                        event = get_task.result()
+                        yield format_sse(event.type, event.to_json())
+                    else:
+                        yield ": ping\n\n"
+                except asyncio.CancelledError:
+                    for task in (get_task, stop_task):
+                        if not task.done():
+                            task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await task
+                    raise
     except TooManyConnectionsError:
         yield format_sse("error", json.dumps({"detail": "too many sse connections"}))
-    except asyncio.CancelledError:
-        raise
 
 
 @router.get(

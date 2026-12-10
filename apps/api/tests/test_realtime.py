@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
 
+from app.api.v1.endpoints import events
 from app.core.realtime import (
     RealtimeBroker,
     RealtimeEvent,
@@ -89,5 +93,51 @@ async def test_broker_fanout_backpressure_and_connection_limit() -> None:
             )
         assert q1.qsize() == 64
         assert q1.get_nowait().type == "ev.6"
+
+    assert broker.subscriber_count == 0
+
+
+async def test_broker_stop_signals_sse_shutdown() -> None:
+    broker = RealtimeBroker(channel="test_events")
+    assert broker.is_stopping is False
+
+    waiter = asyncio.create_task(broker.wait_stop())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+
+    await broker.stop()
+    assert broker.is_stopping is True
+    await asyncio.wait_for(waiter, timeout=1.0)
+
+
+async def test_event_stream_reraises_cancelled_error_after_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = RealtimeBroker(channel="test_events")
+    monkeypatch.setattr(events, "realtime_broker", broker)
+
+    class _FakeRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    ctx = SimpleNamespace(user=SimpleNamespace(id=uuid4()), active_org_id=None)
+    stream = events._event_stream(  # pyright: ignore[reportPrivateUsage]
+        cast("Any", _FakeRequest()),
+        cast("Any", ctx),
+        heartbeat_s=30,
+    )
+
+    first_frame = await anext(stream)
+    assert first_frame.startswith("event: connected\n")
+    assert broker.subscriber_count == 1
+
+    async def _next_frame() -> str:
+        return await anext(stream)
+
+    next_task = asyncio.create_task(_next_frame())
+    await asyncio.sleep(0)
+    next_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await next_task
 
     assert broker.subscriber_count == 0
