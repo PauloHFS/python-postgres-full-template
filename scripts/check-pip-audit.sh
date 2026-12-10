@@ -48,7 +48,7 @@ fi
 # Dezenas de pacotes e o esperado quando exportamos do projeto; um requirements
 # passado explicitamente (fixture de teste, lista curada) pode ser pequeno.
 PKGS="$(grep -cE '^[A-Za-z0-9]' "$REQ" || true)"
-if [[ -z "$1" && "${PKGS:-0}" -lt 10 ]]; then
+if [[ -z "${1:-}" && "${PKGS:-0}" -lt 10 ]]; then
     echo "::error::export com apenas $PKGS pacote(s); esperado dezenas."
     echo "Export truncado nao e auditoria: reprovando."
     exit 1

@@ -64,7 +64,11 @@ def test_gate_reprova_requirements_vazio(tmp_path: Path) -> None:
 
 @pytest.mark.integration
 def test_gate_aprova_export_real_do_projeto() -> None:
-    """O caminho feliz: exporta de apps/api e audita. Precisa de rede (PyPI)."""
+    """O caminho feliz: exporta de apps/api e audita. Precisa de rede e do uv.
+
+    Fora do CI por decisão de particionamento (ADR-0003): o CI já roda este
+    mesmo caminho no job `pip-audit`. Aqui ele é regressão local do script.
+    """
     res = _run()
     assert res.returncode == 0, f"gate reprovou o export real:\n{res.stdout}{res.stderr}"
     assert "nenhuma vulnerabilidade" in res.stdout.lower()
