@@ -245,7 +245,23 @@ Use a menor matriz que cubra a mudança e rode `just ci` antes de submeter alter
 
 `just ci` inclui `just semgrep` (SAST), as auditorias de dependências e `just e2e-mock`; não inclui build do frontend, E2E contra a stack real, build Docker, Trivy nem o teste de restauração; rode esses checks quando a mudança os alcançar. O pre-commit não substitui `just ci`.
 
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked in GitHub Issues for `PauloHFS/python-postgres-full-template` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Triage uses the default five-label vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+This repo uses a single-context domain-doc layout: root `GLOSSARY.md` and root `docs/adr/`. See `docs/agents/domain.md`.
+
+
 <!-- TEMPLATE-ONLY:START — apague tudo daqui até TEMPLATE-ONLY:END ao clonar o template para um projeto real -->
+
 ## 6. Modo template (apague esta seção ao clonar)
 
 Vale **somente** enquanto este repositório for o template em si. Em um projeto derivado esta seção não existe; se existir, ignore-a e avise o usuário para apagá-la.
