@@ -100,6 +100,10 @@ mutate-check min="72":
 bandit:
     cd apps/api && uv run bandit -r app --severity-level medium
 
+# Audit das dependencias de PRODUCAO do backend (export real, não o venv de sync)
+audit:
+    bash scripts/check-pip-audit.sh
+
 # Scan SAST com as regras do projeto (semgrep.yml); requer `pipx install semgrep`
 semgrep:
     SEMGREP_SEND_METRICS=off semgrep scan --config semgrep.yml --error apps/api/app apps/web/src apps/web/e2e
