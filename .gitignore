@@ -19,6 +19,7 @@ apps/api/.venv/
 apps/api/.venv-audit/
 apps/api/dist/
 apps/api/build/
+apps/api/mutants/
 
 # ---- Node (apps/web) ----
 apps/web/node_modules/

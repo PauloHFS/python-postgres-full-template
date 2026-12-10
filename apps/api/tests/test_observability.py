@@ -13,11 +13,22 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from opentelemetry import trace
 from opentelemetry.context import Context
+from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.logging import LoggingInstrumentor
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+from opentelemetry.sdk._logs.export import (
+    InMemoryLogRecordExporter,
+    LogRecordExportResult,
+    SimpleLogRecordProcessor,
+)
+from opentelemetry.sdk.metrics.export import MetricExportResult
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import Decision
 from pydantic import ValidationError
@@ -43,7 +54,10 @@ from app.core.observability import (
     record_job_metric,
     setup_logs,
     setup_metrics,
+    setup_observability,
+    shutdown_tracing,
 )
+from app.db.session import engine
 
 
 def _tracer_with_exporter() -> tuple[trace.Tracer, InMemorySpanExporter]:
@@ -334,3 +348,45 @@ async def test_unhandled_500_preserves_x_trace_id_and_sentry_tag() -> None:
 def test_settings_rejects_non_positive_otel_limits(field_name: str) -> None:
     with pytest.raises(ValidationError):
         Settings.model_validate({field_name: 0})
+
+
+def test_setup_observability_installs_single_structlog_safe_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`setup_observability` não pode anexar um `LoggingHandler` cru além do `_StructlogSafeLoggingHandler`."""
+
+    def _const_export(result: Any) -> Any:
+        def _export(*_args: Any, **_kwargs: Any) -> Any:
+            return result
+
+        return _export
+
+    monkeypatch.setattr(settings, "otel_exporter_otlp_endpoint", "http://127.0.0.1:4318")
+    monkeypatch.setattr(OTLPSpanExporter, "export", _const_export(SpanExportResult.SUCCESS))
+    monkeypatch.setattr(OTLPMetricExporter, "export", _const_export(MetricExportResult.SUCCESS))
+    monkeypatch.setattr(OTLPLogExporter, "export", _const_export(LogRecordExportResult.SUCCESS))
+
+    test_app = FastAPI()
+    root = logging.getLogger()
+    handlers_before = list(root.handlers)
+    try:
+        provider = setup_observability(test_app)
+        assert provider is not None
+        get_logger("test.setup_observability").info("log limpo", user_id=42)
+
+        otel_handlers = [h for h in root.handlers if isinstance(h, LoggingHandler)]
+        assert len(otel_handlers) == 1
+        assert type(otel_handlers[0]).__name__ == "_StructlogSafeLoggingHandler"
+    finally:
+        FastAPIInstrumentor.uninstrument_app(test_app)
+        SQLAlchemyInstrumentor().uninstrument(engine=engine.sync_engine)
+        LoggingInstrumentor().uninstrument()
+        shutdown_tracing()
+        # `setup_logs()` troca os handlers do root; restaurá-los evita que os testes
+        # seguintes exportem logs para o endpoint OTLP instalado pelo monkeypatch.
+        root.handlers = handlers_before
+
+    stderr = capsys.readouterr().err
+    assert "Invalid type" not in stderr
+    assert "recursive logging" not in stderr
