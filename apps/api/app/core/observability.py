@@ -38,7 +38,12 @@ from opentelemetry.sdk.trace.sampling import (
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.core.config import Settings, settings
-from app.core.logging import add_trace_context, redact_pii
+from app.core.logging import (
+    add_trace_context,
+    redact_pii,
+    sanitize_log_attributes,
+)
+from app.jobs.log_redaction import ProcrastinateLogRedactionFilter
 
 _tracer_provider: TracerProvider | None = None
 _meter_provider: MeterProvider | None = None
@@ -238,9 +243,10 @@ def build_otel_log_handler(logger_provider: Any, level: int) -> logging.Handler:
             # e `_name` no LogRecord; filtrá-los evita warning + recursão no OTel SDK.
             attributes.pop("_logger", None)
             attributes.pop("_name", None)
-            return attributes, event_name
+            return sanitize_log_attributes(attributes, logger_name=record.name), event_name
 
     handler = _StructlogSafeLoggingHandler(level=level, logger_provider=logger_provider)
+    handler.addFilter(ProcrastinateLogRedactionFilter())
     foreign_chain: list[structlog.types.Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,

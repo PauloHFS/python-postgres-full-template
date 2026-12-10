@@ -136,3 +136,27 @@ O comando remove linhas expiradas de `kv_cache`, `sessions`, `auth_tokens`, `rat
   - `sast`, `dependency-audit`, `docker` (build, boot real de `migrate` + `api` + `worker`, scan Trivy) e `restore-test`
 - **Deploy (`.github/workflows/deploy.yml`)**: build multi-arch/OCI no GHCR + SBOM SPDX + assinatura Cosign OIDC em tags `v*` ou `workflow_dispatch`.
 - **SonarQube (`.github/workflows/sonarqube.yml`)**: análise estática e cobertura (`apps/api/coverage.xml` via `pytest-cov` e `apps/web/coverage/lcov.info` via `@vitest/coverage-v8`) configurada em `sonar-project.properties`. Roda em `push` na `main` e em `pull_request` apenas quando a variável de repositório `SONAR_ENABLED` é `'true'`, exigindo os secrets `SONAR_TOKEN` e `SONAR_HOST_URL` (`sonar.projectKey` usa o nome do repositório).
+
+---
+
+## 8. Redação de PII/segredos nos logs
+
+Os logs passam por duas camadas de sanitização, ambas **fail-closed**: o que não está
+explicitamente liberado vira `[REDACTED]`.
+
+- **Aplicação + OTel** (`app/core/log_redaction.py`): redige por *chave* (lista explícita +
+  sufixos como `_token`, `_password`, `_cpf`, `_email`) e, em strings livres, por padrão
+  objetivo — e-mail, CPF formatado, `Bearer`, JWT, prefixos conhecidos (`sk_`, `ghp_`, …),
+  telefone E.164 e OTP isolado. Processadores que terminam em `_fp` (fingerprints) e nomes
+  técnicos (`table_name`, `span_name`, `task_name`, …) são preservados.
+- **Procrastinate** (`app/jobs/log_redaction.py`): `task_kwargs`, `Job.call_string`,
+  `Job.log_context()` e resultados de job usam **allowlist**, não blocklist — qualquer chave
+  ou tipo fora dela é redigido. O filtro é instalado em `logging.Logger.handle`, então vale
+  também para loggers filhos com `propagate=False` e para handlers anexados depois do boot.
+
+A mesma política é aplicada no caminho OTel: `sanitize_log_attributes()` roda dentro do
+`_StructlogSafeLoggingHandler`, antes do `LogRecord` virar atributo de span/log.
+
+Adicionar um log com um campo novo não exige mexer nas listas — o default já é redigir. Para
+tornar um campo visível, adicione-o à allowlist correspondente e cubra com teste em
+`tests/test_lgpd_hygiene.py` ou `tests/test_properties_logging.py`.

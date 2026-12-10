@@ -1,7 +1,8 @@
 """Logging estruturado (JSON em prod, console em dev).
 
-Configura o stdlib logging + structlog para que os logs saiam
-no formato escolhido pelo operador.
+Configura o stdlib logging + structlog para que os logs saiam no formato escolhido
+pelo operador, conectando a sanitização LGPD de `app.core.log_redaction` e
+`app.jobs.log_redaction`.
 """
 
 from __future__ import annotations
@@ -9,59 +10,59 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Mapping, MutableMapping
-from typing import Any, cast
+from typing import Any
 
 import structlog
 from opentelemetry import trace
 
 from app.core.config import settings
-
-_SENSITIVE_LOG_KEYS = frozenset(
-    {
-        "authorization",
-        "body",
-        "cookie",
-        "cpf",
-        "current_password",
-        "email",
-        "html",
-        "new_password",
-        "password",
-        "password_hash",
-        "pending_token",
-        "phone",
-        "secret",
-        "set_cookie",
-        "set-cookie",
-        "text",
-        "token",
-        "totp_secret",
-        "totp_secret_enc",
-    }
+from app.core.log_redaction import REDACTED, is_sensitive_log_key, redact_app_value
+from app.jobs.log_redaction import (
+    install_procrastinate_log_filters,
+    is_procrastinate_logger,
+    sanitize_procrastinate_attr,
 )
 
 
-def _redact_mapping(data: Mapping[str, Any]) -> dict[str, Any]:
-    cleaned: dict[str, Any] = {}
-    for key, value in data.items():
-        if key.strip().lower() in _SENSITIVE_LOG_KEYS:
-            cleaned[key] = "[REDACTED]"
-        elif isinstance(value, Mapping):
-            cleaned[key] = _redact_mapping(cast(Mapping[str, Any], value))
-        else:
-            cleaned[key] = value
-    return cleaned
+def _sanitize_structured_entry(
+    key: str,
+    value: Any,
+    *,
+    procrastinate_record: bool,
+) -> Any:
+    if procrastinate_record:
+        return sanitize_procrastinate_attr(key, value)
+    if is_sensitive_log_key(key):
+        return REDACTED
+    return redact_app_value(value)
+
+
+def sanitize_log_attributes(
+    attributes: Mapping[str, Any],
+    *,
+    logger_name: str | None = None,
+) -> dict[str, Any]:
+    """Sanitiza atributos estruturados de um `LogRecord` antes da exportação OTel."""
+    procrastinate_record = is_procrastinate_logger(logger_name)
+    return {
+        key: _sanitize_structured_entry(key, value, procrastinate_record=procrastinate_record)
+        for key, value in attributes.items()
+    }
 
 
 def redact_pii(
     _logger: Any, _method_name: str, event_dict: MutableMapping[str, Any]
 ) -> MutableMapping[str, Any]:
-    """Processor structlog: redige chaves com PII/segredos sem tocar fingerprints (`*_fp`)."""
+    """Processor structlog: redige PII/segredos sem tocar fingerprints (`*_fp`)."""
+    logger_name = str(event_dict.get("logger") or "")
+    procrastinate_event = is_procrastinate_logger(logger_name)
+
     for key in list(event_dict.keys()):
-        if key.strip().lower() in _SENSITIVE_LOG_KEYS:
-            event_dict[key] = "[REDACTED]"
-        elif isinstance(event_dict[key], Mapping):
-            event_dict[key] = _redact_mapping(cast(Mapping[str, Any], event_dict[key]))
+        event_dict[key] = _sanitize_structured_entry(
+            key,
+            event_dict[key],
+            procrastinate_record=procrastinate_event,
+        )
     return event_dict
 
 
@@ -131,6 +132,7 @@ def _configure_logging() -> None:
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(level)
+    install_procrastinate_log_filters()
 
     # Silencia bibliotecas muito barulhentas
     for noisy in ("uvicorn.access", "sqlalchemy.engine.Engine", "httpx"):
