@@ -22,8 +22,16 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
 
+      # Mesmo motivo do job `backend` do ci.yml: o teste das regras do
+      # semgrep.yml falha (em vez de pular) quando o binário não existe, e
+      # este job carrega a suíte inteira. Versão única com o ci.yml.
+      - name: Instalar Semgrep (para o teste das regras)
+        run: uv tool install "semgrep==1.182.1"
+
       - name: Backend tests & coverage
         working-directory: apps/api
+        env:
+          SEMGREP_SEND_METRICS: "off"
         run: |
           uv sync --locked
           uv run --with pytest-cov pytest --cov=app --cov-report=xml:coverage.xml tests
