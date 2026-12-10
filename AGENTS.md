@@ -125,6 +125,7 @@ Este arquivo se aplica à raiz do repositório e a todos os diretórios abaixo d
 - Spec que exige a API real deve **pular** quando ela não estiver disponível (`backendAvailable` em `e2e/helpers.ts`) — falhar por falta de stack esconde regressão real.
 - `just e2e-full` sobe o compose e roda contra a SPA servida pela API em `:8000` (`E2E_BASE_URL=http://localhost:8000`). O recipe semeia um superuser determinístico (`app.cli create-user ... --superuser`; `E2E_ADMIN_EMAIL`/`E2E_ADMIN_PASSWORD` sobrescrevem o default) porque `POST /users/enqueue-email` é superuser-only, e o Dashboard só mostra a seção de job para superuser.
 - Use seletores acessíveis (`getByRole`/`getByLabel`); não crie `data-testid` novo.
+- **`retries: 0`** (sem exceção por env var): flake reprova o PR. Qualquer exceção futura precisa ser explícita e datada neste parágrafo, com motivo — resolver flake é corrigir o spec/ambiente, não reintroduzir retry. O trace de falha (`retain-on-failure`) é publicado como artifact do run para evidência.
 
 ### Observabilidade e tracing
 
