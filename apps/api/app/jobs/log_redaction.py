@@ -304,7 +304,9 @@ def _sanitize_procrastinate_result_value(value: Any) -> Any:
                     v if isinstance(v, (int, float)) and not isinstance(v, bool) else REDACTED
                 )
             else:
-                cleaned[key_str] = REDACTED
+                # Chave fora da allowlist pode ser PII por si so ({"alice@example.com": ...});
+                # `str(k)` cru a colocaria no log mesmo com o valor redigido.
+                cleaned[_safe_unknown_key_label(key_str)] = REDACTED
         return cleaned
     if isinstance(value, list):
         return [_sanitize_procrastinate_result_value(item) for item in cast(list[Any], value)]
@@ -372,7 +374,7 @@ def _sanitize_worker_context(worker_ctx: Mapping[Any, Any]) -> dict[str, Any]:
         if normalize_log_key_name(key_str) in _SAFE_WORKER_FIELDS:
             cleaned[key_str] = sanitize_scalar_or_sequence(v)
         else:
-            cleaned[key_str] = REDACTED
+            cleaned[_safe_unknown_key_label(key_str)] = REDACTED
     return cleaned
 
 

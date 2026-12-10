@@ -15,6 +15,8 @@ from app.core.log_redaction import redact_app_value, redact_free_text
 from app.core.logging import redact_pii, sanitize_log_attributes
 from app.jobs.log_redaction import (
     ProcrastinateLogRedactionFilter,
+    _sanitize_procrastinate_result_value,  # pyright: ignore[reportPrivateUsage]
+    _sanitize_worker_context,  # pyright: ignore[reportPrivateUsage]
     sanitize_job_kwargs,
     sanitize_procrastinate_message,
 )
@@ -507,3 +509,26 @@ def test_composite_secret_keys_are_redacted_in_free_text(text: str) -> None:
     assert "[REDACTED]" in redact_free_text(text)
     assert "abc123" not in redact_free_text(text)
     assert "hunter2" not in redact_free_text(text)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        ({"count": 3}, {"count": 3}),
+        ({"alice@example.com": "x"}, {"[REDACTED]": "[REDACTED]"}),
+        ({"not an identifier": "x"}, {"[REDACTED]": "[REDACTED]"}),
+    ],
+)
+def test_procrastinate_result_keys_with_pii_fail_closed(
+    outcome: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """Chave tecnica sobrevive ao log; chave com PII nao vira texto."""
+    assert _sanitize_procrastinate_result_value(outcome) == expected
+
+
+def test_worker_context_keys_with_pii_fail_closed() -> None:
+    """Mesma regra no `Worker` logado pelo Procrastinate."""
+    assert _sanitize_worker_context({"worker_id": 1, "alice@example.com": "x"}) == {
+        "worker_id": 1,
+        "[REDACTED]": "[REDACTED]",
+    }
