@@ -185,7 +185,14 @@ class SecurityHeadersMiddleware:
                         getattr(settings, "csp_connect_src", None),
                         getattr(settings, "sentry_dsn", None),
                     )
-                    headers.setdefault("Content-Security-Policy", csp)
+                    # report-only não é um header "extra": é a mesma política com header
+                    # diferente. Emitir os dois faria o browser aplicar o enforce.
+                    csp_header = (
+                        "Content-Security-Policy-Report-Only"
+                        if getattr(settings, "csp_report_only", False)
+                        else "Content-Security-Policy"
+                    )
+                    headers.setdefault(csp_header, csp)
                 if path.startswith("/assets/") and message.get("status") == 200:
                     headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
             await send(message)

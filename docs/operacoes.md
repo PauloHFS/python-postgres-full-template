@@ -67,7 +67,7 @@ O Rustrak implementa o protocolo de ingestão do Sentry, mantendo traces no Temp
   ```
 - **Frontend React (`apps/web`)**:
   Injete `VITE_SENTRY_DSN` e `VITE_APP_VERSION` no build da imagem (`--build-arg` no Dockerfile). **Nunca** exponha `OTEL_EXPORTER_OTLP_HEADERS` ou tokens privados em variáveis `VITE_*`.
-- **CSP em produção**: o `SecurityHeadersMiddleware` adiciona automaticamente a origem de `SENTRY_DSN` em `connect-src`. Se o frontend usar um host de Rustrak diferente do backend (ou se `SENTRY_DSN` não estiver definido no backend), informe a origem em `CSP_CONNECT_SRC=https://rustrak.seu-dominio.com`.
+- **CSP em produção**: o `SecurityHeadersMiddleware` adiciona automaticamente a origem de `SENTRY_DSN` em `connect-src`. Se o frontend usar um host de Rustrak diferente do backend (ou se `SENTRY_DSN` não estiver definido no backend), informe a origem em `CSP_CONNECT_SRC=https://rustrak.seu-dominio.com`. Diretivas completas, modo `CSP_REPORT_ONLY` e procedimento de migração para `enforce`: [`docs/csp.md`](csp.md).
 
 ---
 
