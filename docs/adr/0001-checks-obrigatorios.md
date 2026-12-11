@@ -33,8 +33,17 @@ com a base antes do merge):
 10. `schema openapi -> web em sync`
 
 O bypass do role admin passa de `always` para `pull_request`: o mantenedor
-contorna a exigência de abrir PR, **não** a de revisão. Isso torna o
-`.github/CODEOWNERS` efetivo contra PRs que não são dele (dependabot, agentes).
+contorna a **exigência de abrir PR** (pode comitar direto na main), mas não
+ganha atalho para mergear um PR com review pendente. Quem nunca tem atalho é
+PR que não é dele — dependabot, agente com token, colaborador novo.
+
+**Limite conhecido:** no GitHub, `bypass_mode: pull_request` só isenta a regra
+`pull_request` (e a revisão de CODEOWNERS que ela carrega). As outras regras do
+ruleset — `required_status_checks`, `non_fast_forward`, `deletion` — continuam
+valendo para esse ator, e ele não pode mergear seu próprio PR com review de
+CODEOWNERS pendente. Se um dia o mantenedor precisar desse atalho, é
+`bypass_mode: always` de volta — e aí o CODEOWNERS vira decorativo por decisão
+explícita, não por descuido.
 
 ## Consequências
 
