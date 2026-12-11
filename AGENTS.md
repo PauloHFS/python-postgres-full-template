@@ -244,7 +244,9 @@ Use a menor matriz que cubra a mudança e rode `just ci` antes de submeter alter
 | Dockerfile, compose ou entrypoint | `just validate-compose` (materializa um `.env` temporário se preciso) + `bash -n scripts/entrypoint.sh` (sem daemon: `docker compose config --quiet`; o build real, o teto de tamanho da imagem e o **boot do stack** são do job `docker` do CI) + `just e2e-full` com daemon (sobe a stack, roda as migrations e a suíte E2E real) |
 | Backup ou restauração | `bash -n scripts/backup.sh scripts/restore.sh scripts/test-restore.sh` + `just test-restore` (roda em container; exige Docker, não client no host) |
 
-`just ci` inclui `just semgrep` (SAST), as auditorias de dependências e `just e2e-mock`; não inclui build do frontend, E2E contra a stack real, build Docker, Trivy nem o teste de restauração; rode esses checks quando a mudança os alcançar. O pre-commit não substitui `just ci`.
+`just ci` inclui `just semgrep` (SAST), as auditorias de dependências e `just e2e-mock`; não inclui build do frontend, E2E contra a stack real, build Docker, Trivy, `knip` nem o teste de restauração; rode esses checks quando a mudança os alcançar. O pre-commit não substitui `just ci`.
+
+**Mapa completo do CI** (o que bloqueia, o que avisa, o que só existe no deploy, e por quê): [`docs/ci.md`](docs/ci.md).
 
 ### Verificação semanal (nunca bloqueia merge)
 
