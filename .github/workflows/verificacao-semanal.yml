@@ -1,0 +1,494 @@
+# =============================================================================
+# Verificação semanal — auditoria que NÃO cabe no PR.
+#
+# Disparo: domingo 03h UTC (mesmo horário do restore-test) + manual.
+#
+# Este workflow NUNCA bloqueia merge nem deploy. Ele existe porque:
+#   - O CI de PR audita só produção (npm audit --omit=dev, pip-audit --no-dev).
+#     Aqui auditamos a árvore completa (dev + prod) nos dois ecossistemas.
+#   - O CI de PR roda 3 specs e2e mockados. Aqui rodamos a suíte inteira contra
+#     o stack real (compose).
+#   - O Socket Firewall audita a instalação em si; é ruidoso demais para PR.
+#
+# Falha neste workflow gera/atualiza UMA issue com a label `semanal`,
+# reutilizada entre execuções. NÃO é required_status_check.
+#
+# Secrets/variáveis necessárias (em Actions secrets ou env do repositório):
+#   Nenhuma — o APP_ENV=local do .env.example é suficiente para subir a stack
+#   de teste. Se o template derivado exigir SECRET_KEY real (prod), defina-a
+#   como secret e adicione ao env do compose neste workflow.
+# =============================================================================
+name: verificacao-semanal
+
+on:
+  schedule:
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Job 1 — Auditoria completa de dependências (dev + prod).
+  # npm audit sem --omit=dev + pip-audit da árvore completa do uv.
+  # --------------------------------------------------------------------------
+  dependencias:
+    name: auditoria completa de dependências (dev+prod)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # --- pip-audit (árvore completa: dev + prod) ---
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: "0.13.5"
+          enable-cache: true
+
+      - name: Export requirements completo (dev+prod)
+        working-directory: apps/api
+        run: |
+          uv export --frozen --format requirements-txt > /tmp/requirements-full.txt
+
+      - name: pip-audit (árvore completa)
+        # O script é a fonte da verdade; aceita um requirements.txt como $1.
+        # Mesma versão do CI de PR (pip-audit@2.10.1), embutida no script.
+        # Publica a lista de achados no resumo do job: um vermelho sem a lista
+        # obriga a abrir o log para saber o que vazou.
+        # NÃO sai com erro aqui: uma vulnerabilidade no Python não pode impedir a
+        # auditoria do JavaScript na mesma execução. O veredito do job é dado no
+        # último step, que falha se qualquer auditoria falhou.
+        id: pip_audit
+        run: |
+          set +e
+          bash scripts/check-pip-audit.sh /tmp/requirements-full.txt > /tmp/pip-audit.out 2>&1
+          RC=$?
+          set -e
+          cat /tmp/pip-audit.out
+          {
+            echo "## pip-audit — árvore completa (dev + prod)"
+            echo
+            echo '```'
+            # Filtra o ruído de progresso; mantém as linhas de achado
+            # (formato: nome  versao  ID  fix) e mensagens de erro.
+            grep -E "PYSEC|CVE|GHSA|[[:space:]]+[0-9]+\.[0-9]" /tmp/pip-audit.out | head -50 \
+              || echo "nenhuma linha de vulnerabilidade na saída"
+            echo '```'
+            echo
+            echo "exit code do gate: \`$RC\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+
+      # --- npm audit completo (dev + prod) ---
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: npm audit completo (dev+prod)
+        id: npm_audit
+        working-directory: apps/web
+        run: |
+          npm ci
+          # Sem --omit=dev: audita a árvore completa (produção + dev).
+          # O CI de PR usa --omit=dev + --audit-level=moderate;
+          # aqui queremos visibilidade completa, sem teto de severidade.
+          # `--json` só para extrair os achados e publicá-los no resumo do job:
+          # um vermelho sem a lista de achados obriga a abrir o log inteiro.
+          set +e
+          npm audit --json > /tmp/npm-audit.json
+          RC=$?
+          set -e
+          if [ -s /tmp/npm-audit.json ]; then
+            python3 - <<'PYEOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          try:
+              d = json.load(open("/tmp/npm-audit.json"))
+          except Exception:
+              print("## npm audit\n\nNão foi possível interpretar a saída JSON.\n")
+              raise SystemExit(0)
+          v = d.get("vulnerabilities") or {}
+          meta = (d.get("metadata") or {}).get("vulnerabilities") or {}
+          print("## npm audit — árvore completa (dev + prod)\n")
+          if not v:
+              print("Nenhuma vulnerabilidade relatada.\n")
+          else:
+              print("| Pacote | Severidade | Direto? | Via |")
+              print("|---|---|---|---|")
+              for nome, info in sorted(v.items(), key=lambda kv: str(kv[1].get("severity"))):
+                  via = info.get("via") or []
+                  via_txt = ", ".join(x for x in via if isinstance(x, str)) or "—"
+                  print(f"| {nome} | {info.get('severity')} | {'sim' if info.get('isDirect') else 'não'} | {via_txt} |")
+              print()
+              print("Totais: " + ", ".join(f"{k}={n}" for k, n in sorted(meta.items())) + "\n")
+          PYEOF
+          fi
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::npm audit encontrou vulnerabilidades (ver a tabela no resumo do job)."
+          fi
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+
+      # Veredito do job: roda sempre, depois das duas auditorias. Falha se
+      # qualquer uma falhou, mas só DEPOIS de as duas terem rodado — uma não
+      # pode esconder a outra.
+      - name: Veredito da auditoria de dependências
+        if: always()
+        run: |
+          PY="${{ steps.pip_audit.outputs.rc }}"
+          NPM="${{ steps.npm_audit.outputs.rc }}"
+          echo "pip-audit: $PY | npm audit: $NPM" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${PY:-0}" != "0" ] || [ "${NPM:-0}" != "0" ]; then
+            echo "::error::auditoria de dependências reprovada (pip-audit=$PY, npm audit=$NPM)."
+            exit 1
+          fi
+          echo "ambas as auditorias passaram (pip-audit e npm audit)"
+
+  # --------------------------------------------------------------------------
+  # Job 2 — Suíte e2e completa contra o stack real.
+  #
+  # Decisão sobre portas: o compose de prod (`docker-compose.yml`) NÃO publica
+  # porta no host. Para o Playwright alcançar a API, usamos o override local
+  # (`docker-compose.override.yml`) que publica 127.0.0.1:8000 e
+  # 127.0.0.1:5432. No runner do GitHub, o host É o runner — o Playwright
+  # consegue bater em localhost:8000 normalmente.
+  #
+  # O spec de passkey (WebAuthn) exige origin http://localhost:5173 (Vite) e
+  # pula automaticamente quando E2E_BASE_URL=http://localhost:8000. Por isso o
+  # job abaixo se chama "exceto passkey": WebAuthn real só funciona com o Vite
+  # como proxy, e este job serve a SPA pela API. O passkey roda no job
+  # `e2e-passkey` (abaixo), que sobe o Vite.
+  # --------------------------------------------------------------------------
+  e2e-completo:
+    name: e2e contra stack real (exceto passkey — exige origin do Vite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: npm ci
+        working-directory: apps/web
+        run: npm ci
+
+      # O compose com override sobe o stack e expõe as portas no host.
+      # O .env.example fornece defaults suficientes para modo local.
+      - name: Boot do stack com override (portas publicadas)
+        run: |
+          set -euo pipefail
+          cp .env.example .env
+          # -f explícito: o compose de prod + o override local (portas).
+          docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build
+          # api precisa responder readiness com o banco de pé.
+          healthz() {
+            docker compose -f docker-compose.yml exec -T api /opt/venv/bin/python -c \
+              "import json, urllib.request; b = json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/healthz', timeout=5)); assert b.get('db') is True, b; print(json.dumps(b))" || return 1
+          }
+          for _ in $(seq 1 60); do
+            if healthz; then break; fi
+            sleep 2
+          done
+          healthz
+          echo "Stack pronto — API respondendo readiness"
+
+      # Semeia um superuser determinístico para specs que exercem admin
+      # (ex.: async-flow exerce POST /users/enqueue-email).
+      - name: Seed superuser para e2e
+        run: |
+          docker compose -f docker-compose.yml exec -T api python -m app.cli create-user \
+            "e2e-admin@example.com" "e2e-admin-password-123" "E2E Admin" --superuser
+
+      # Instala o Chromium para o Playwright.
+      - name: Restore cache dos browsers do Playwright
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+
+      - name: Install Chromium
+        timeout-minutes: 10
+        env:
+          PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT: "120000"
+        run: |
+          cd apps/web
+          set -euo pipefail
+          if timeout --kill-after=15s 3m npx playwright install chromium; then
+            exit 0
+          fi
+          echo "::warning::install sem --with-deps falhou; tentando com --with-deps"
+          for attempt in 1 2 3; do
+            sudo pkill -f "apt-get install" >/dev/null 2>&1 || true
+            sudo rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1 || true
+            if timeout --kill-after=15s 3m npx playwright install --with-deps chromium; then
+              exit 0
+            fi
+            echo "::warning::install do Chromium falhou (tentativa ${attempt}/3); repetindo"
+            sleep $((attempt * 10))
+          done
+          echo "::error::não foi possível instalar o Chromium"
+          exit 1
+
+      - name: Cache dos browsers do Playwright
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+
+      # 9 dos 10 specs contra a SPA servida pela API em :8000. O décimo
+      # (passkey) exige origin :5173 do Vite e roda no job `e2e-passkey`.
+      - name: E2E contra stack real (exceto passkey)
+        timeout-minutes: 10
+        working-directory: apps/web
+        env:
+          E2E_BASE_URL: http://localhost:8000
+          E2E_ADMIN_EMAIL: e2e-admin@example.com
+          E2E_ADMIN_PASSWORD: e2e-admin-password-123
+        run: npm run e2e
+
+      # Cleanup: derruba o stack mesmo que o e2e tenha falhado.
+      - name: Cleanup do compose
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.override.yml down -v
+
+  # --------------------------------------------------------------------------
+  # Job 2b — Passkey (WebAuthn) contra o Vite.
+  #
+  # A cerimônia WebAuthn real exige origin http://localhost:5173, e o backend
+  # valida `expected_origin == WEB_ORIGIN` (default http://localhost:5173). O
+  # Vite proxia /api -> :8000, então o stack precisa estar de pé e a SPA é
+  # servida pelo Vite, não pela API.
+  #
+  # É o único spec que não caberia no job acima; isolá-lo aqui mantém o
+  # `e2e-completo` honesto no nome.
+  # --------------------------------------------------------------------------
+  e2e-passkey:
+    name: e2e passkey contra o Vite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Restore cache dos browsers do Playwright
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+
+      - name: npm ci
+        working-directory: apps/web
+        run: npm ci
+
+      # DEPOIS do npm ci de propósito: `npx playwright` resolve a versão pinada
+      # no lockfile do projeto. Antes do npm ci, o npx baixa a latest do registry
+      # e o browser instalado pode não casar com o que os testes esperam.
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Subir o stack (compose de prod + override local)
+        run: |
+          cp .env.example .env
+          docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8000/api/v1/healthz >/dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          echo "::error::API não respondeu /api/v1/healthz em 60s"
+          docker compose -f docker-compose.yml -f docker-compose.override.yml logs api || true
+          exit 1
+
+      # O Vite precisa escutar na 5173 e proxear /api -> :8000, o que é a
+      # configuração padrão do vite.config.ts deste repo.
+      - name: Passkey (Vite como origin)
+        working-directory: apps/web
+        env:
+          E2E_BASE_URL: http://localhost:5173
+        run: |
+          npx vite --port 5173 --strictPort &
+          VITE_PID=$!
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:5173 >/dev/null 2>&1 && break
+            sleep 1
+          done
+          npm run e2e -- e2e/passkey.spec.ts
+          code=$?
+          kill $VITE_PID 2>/dev/null || true
+          exit $code
+
+      - name: Cleanup do compose
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.override.yml down -v
+
+  # --------------------------------------------------------------------------
+  # Job 3 — Auditoria de lockfile/instalação via Socket Firewall.
+  #
+  # O Socket Firewall Free (sfw) audita a instalação em tempo real,
+  # bloqueando pacotes maliciosos antes que cheguem ao disco.
+  # Funciona sem API key (modo gratuito).
+  #
+  # ESTE JOB É AUDITORIA, NÃO GATE DE PR. Falha aqui NÃO bloqueia merge.
+  # Se o sfw não puder ser instalado (ex.: outage do registry), o job
+  # falha com mensagem clara — o resumo semanal vai reportar.
+  # --------------------------------------------------------------------------
+  lockfile:
+    name: auditoria de lockfile (Socket Firewall Free)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Instalar Socket Firewall Free (sfw)
+        run: |
+          echo "::group::Instalando Socket Firewall"
+          if npm install -g sfw@2.0.6; then
+            echo "Socket Firewall instalado: $(sfw --version 2>&1 || true)"
+          else
+            echo "::error::Falha ao instalar sfw (Socket Firewall Free)."
+            echo "         O registry npm pode estar indisponível ou a versão foi removida."
+            echo "         Este job é auditoria semanal — não bloqueia merge."
+            exit 1
+          fi
+          echo "::endgroup::"
+
+      - name: npm ci via Socket Firewall
+        run: |
+          echo "::group::npm ci auditado pelo Socket Firewall"
+          # sfw wrappeia o npm ci e audita cada pacote durante a instalação.
+          # Sem API key: usa o modo gratuito (Firewall Free).
+          sfw npm ci
+          echo "::endgroup::"
+          echo "Socket Firewall: instalação auditada sem bloqueios"
+
+  # --------------------------------------------------------------------------
+  # Job 4 — Resumo semanal.
+  #
+  # Sempre roda (if: always()), mesmo que os jobs anteriores falhem.
+  # Escreve $GITHUB_STEP_SUMMARY e, em caso de falha, gere/atualiza
+  # UMA issue com a label `semanal`, reutilizada entre execuções.
+  # --------------------------------------------------------------------------
+  resumo:
+    name: resumo semanal
+    runs-on: ubuntu-latest
+    needs: [dependencias, e2e-completo, e2e-passkey, lockfile]
+    if: always()
+    # Duas execuções não podem abrir duas issues: o workflow_dispatch manual no
+    # mesmo dia que o schedule veria a listagem vazia duas vezes. A fila
+    # serializa; sem cancel-in-progress para não matar um relatório em curso.
+    concurrency:
+      group: verificacao-semanal-resumo
+      cancel-in-progress: false
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Montar resumo
+        id: summary
+        run: |
+          # Coleta os resultados de cada job via a API do GitHub Actions.
+          # needs.*.result: 'success' | 'failure' | 'skipped' | 'cancelled'
+          DEPS_RESULT="${{ needs.dependencias.result }}"
+          E2E_RESULT="${{ needs.e2e-completo.result }}"
+          PASSKEY_RESULT="${{ needs.e2e-passkey.result }}"
+          LOCK_RESULT="${{ needs.lockfile.result }}"
+
+          FAILED=""
+          if [ "$DEPS_RESULT" != "success" ]; then FAILED="$FAILED dependencias"; fi
+          if [ "$E2E_RESULT" != "success" ]; then FAILED="$FAILED e2e-completo"; fi
+          if [ "$PASSKEY_RESULT" != "success" ]; then FAILED="$FAILED e2e-passkey"; fi
+          if [ "$LOCK_RESULT" != "success" ]; then FAILED="$FAILED lockfile"; fi
+
+          {
+            echo "## Verificação Semanal — $(date -u +'%Y-%m-%d %H:%M UTC')"
+            echo
+            echo "| Job | Resultado |"
+            echo "| --- | --- |"
+            echo "| dependências (dev+prod) | $DEPS_RESULT |"
+            echo "| e2e contra stack real (exceto passkey) | $E2E_RESULT |"
+            echo "| e2e passkey contra o Vite | $PASSKEY_RESULT |"
+            echo "| lockfile (Socket Firewall) | $LOCK_RESULT |"
+            echo
+            if [ -n "$FAILED" ]; then
+              echo ":x: **Jobs com falha:**${FAILED}"
+              echo
+              echo "Detalhes: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            else
+              echo ":white_check_mark: Todos os jobs passaram."
+              echo
+              echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            fi
+          } > "$GITHUB_STEP_SUMMARY"
+
+          # Exporta para o step seguinte (issue).
+          echo "failed=${FAILED}" >> "$GITHUB_OUTPUT"
+
+      - name: "Reportar falha em issue (label: semanal)"
+        if: steps.summary.outputs.failed != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FAILED="${{ steps.summary.outputs.failed }}"
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          BODY=":warning: **Verificação semanal com falha** — $(date -u +'%Y-%m-%d %H:%M UTC')
+          Jobs com falha:${FAILED}
+          [Ver run](${RUN_URL})"
+
+          # Procura issue aberta com a label 'semanal'.
+          EXISTING=$(gh issue list --label semanal --state open --json number --jq '.[0].number' 2>/dev/null || echo "")
+
+          if [ -n "$EXISTING" ]; then
+            echo "Atualizando issue existente: #${EXISTING}"
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            echo "Criando nova issue com label semanal"
+            # A label pode nao existir ainda neste repo (template novo). Sem ela,
+            # `gh issue create --label` falha e o relatorio se perde.
+            gh label create semanal \
+              --color ededed \
+              --description "Relatorio da verificacao semanal" 2>/dev/null || true
+            gh issue create \
+              --title "Verificação semanal: falha detectada" \
+              --body "$BODY" \
+              --label semanal
+          fi

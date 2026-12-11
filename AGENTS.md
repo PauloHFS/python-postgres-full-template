@@ -246,6 +246,15 @@ Use a menor matriz que cubra a mudança e rode `just ci` antes de submeter alter
 
 `just ci` inclui `just semgrep` (SAST), as auditorias de dependências e `just e2e-mock`; não inclui build do frontend, E2E contra a stack real, build Docker, Trivy nem o teste de restauração; rode esses checks quando a mudança os alcançar. O pre-commit não substitui `just ci`.
 
+### Verificação semanal (nunca bloqueia merge)
+
+`.github/workflows/verificacao-semanal.yml` roda todo domingo às 03h (e sob demanda via `workflow_dispatch`) o que **não cabe no PR**:
+
+- `npm audit` e `pip-audit` da árvore **completa** (dev + prod) — o vetor de ataque mora em dev dependency com script de instalação, e o `npm ci` do CI não é o ambiente de ninguém;
+- a suíte E2E **inteira** contra a stack real (no PR só rodam 3 specs mockados);
+- auditoria de lockfile e de instalação (Socket Firewall).
+
+**Regra:** semanal nunca entra em `required_status_checks` e nunca bloqueia merge ou deploy. Vermelho ali é informação, não obstáculo — o resultado vai no resumo do run e, em falha, numa issue com a label `semanal` (reutilizada entre execuções, não uma por domingo).
 ## Agent skills
 
 ### Issue tracker
