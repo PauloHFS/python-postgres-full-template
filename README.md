@@ -161,6 +161,7 @@ Este README é o índice e o caminho feliz. Os guias de fundo vivem em `docs/`:
 | [docs/auth.md](docs/auth.md) | Sessão `__Host-`, gestão de sessões, verificação de e-mail, step-up reauth, 2FA (TOTP + passkey), ABAC multi-tenant e auditoria |
 | [docs/lgpd.md](docs/lgpd.md) | LGPD por design: PII Vault (`users` × `user_pii`), retenção no Procrastinate, auditoria `audit_logs`, portabilidade, tombstones, NF-e e guia futuro do Nível 3 (Crypto-Shredding) |
 | [docs/operacoes.md](docs/operacoes.md) | Observability (**LGTM Stack** — Alloy, Loki, Grafana, Tempo, Mimir/Prometheus — + **Rustrak** + Blackbox Exporter), SMTP, CLI/DLQ e CI |
+| [docs/ci.md](docs/ci.md) | **Mapa do CI**: os 10 checks obrigatórios em PR (com teto de tempo), o que roda só no semanal, o que só existe no deploy, o que ficou deliberadamente fora e por quê, e como mudar um gate sem enfraquecê-lo |
 | [docs/architecture.md](docs/architecture.md) | As ADRs: Postgres-only, Procrastinate, bcrypt, OpenAPI, SPA mesma origem, Core vs ORM, hardening de produção, supply chain… |
 | [docs/tuning.md](docs/tuning.md) | Dimensionamento por faixa de VPS (quando a VPS padrão de 4 vCPU/8 GB começa a apertar, o primeiro gargalo é conexão/pool do banco, não a API), knobs do Postgres por RAM, pgbouncer, uvicorn/bcrypt e a tabela de medição |
 
