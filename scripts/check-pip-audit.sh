@@ -57,13 +57,19 @@ if [[ -n "$REQ_EH_EXPORT" && "${PKGS:-0}" -lt 10 ]]; then
     echo "Export truncado nao e auditoria: reprovando."
     exit 1
 fi
+
+# Argumentos extras repassados ao pip-audit (ex.: --no-deps, usado pelos testes
+# para auditar so o pacote listado, sem resolver a arvore).
+shift || true
+EXTRA_ARGS=("$@")
+
 echo "==> Auditando $PKGS pacotes de producao de $REQ"
 
 # TMPDIR explicito: em ambientes com /tmp montado noexec o pip-audit nao
 # consegue executar o venv temporario e falharia com um erro que parece bug.
 TMPDIR="${TMPDIR:-/var/tmp}"
 
-if ! TMPDIR="$TMPDIR" uvx "pip-audit@$PIP_AUDIT_VERSION" -r "$REQ" --progress-spinner off; then
+if ! TMPDIR="$TMPDIR" uvx "pip-audit@$PIP_AUDIT_VERSION" -r "$REQ" --progress-spinner off "${EXTRA_ARGS[@]}"; then
     echo "::error::vulnerabilidades conhecidas nas dependencias de producao (ver acima)."
     exit 1
 fi
