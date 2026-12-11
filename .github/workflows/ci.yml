@@ -15,14 +15,15 @@ concurrency:
 permissions:
   contents: read
 
+# Fonte unica da versao do Semgrep: os jobs `backend` e `sast` herdam daqui.
+env:
+  SEMGREP_VERSION: "1.182.1"
+
 jobs:
   backend:
     name: backend (lint + type + test + sast)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      # Fonte unica da versao do Semgrep usada no CI (aqui e no job `sast`).
-      SEMGREP_VERSION: "1.182.1"
     defaults:
       run:
         working-directory: apps/api
@@ -55,7 +56,7 @@ jobs:
       # O binario do Semgrep precisa estar aqui: `tests/test_semgrep_rules.py`
       # prova que cada regra do semgrep.yml reprova. Sem o binario ele virava
       # `pytest.skip` e o gate das regras nunca era exercitado no CI.
-      # Versao em variavel de ambiente: fonte unica com o job `sast`.
+      # Versao herdada do env de workflow (fonte unica com o job `sast`).
       - name: Instalar Semgrep (para o teste das regras)
         run: uv tool install "semgrep==$SEMGREP_VERSION"
 
@@ -125,8 +126,6 @@ jobs:
     timeout-minutes: 10
     env:
       SEMGREP_SEND_METRICS: "off"
-      # Mesma fonte de versao do job `backend`, onde o teste das regras roda.
-      SEMGREP_VERSION: "1.182.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
