@@ -11,6 +11,10 @@ jobs:
   sonarqube:
     name: SonarQube Analysis
     runs-on: ubuntu-latest
+    env:
+      # Fonte unica com o ci.yml (jobs `backend` e `sast`): o mesmo pin de
+      # Semgrep para instalar o binario e para o scan das regras.
+      SEMGREP_VERSION: "1.182.1"
     if: ${{ vars.SONAR_ENABLED == 'true' }}
 
     steps:
@@ -26,7 +30,7 @@ jobs:
       # semgrep.yml falha (em vez de pular) quando o binário não existe, e
       # este job carrega a suíte inteira. Versão única com o ci.yml.
       - name: Instalar Semgrep (para o teste das regras)
-        run: uv tool install "semgrep==1.182.1"
+        run: uv tool install "semgrep==$SEMGREP_VERSION"
 
       - name: Backend tests & coverage
         working-directory: apps/api
