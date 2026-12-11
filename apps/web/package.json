@@ -17,6 +17,7 @@
     "format": "biome format",
     "format:fix": "biome format --write",
     "test": "vitest run",
+    "knip": "npm run knip:check",
     "knip:check": "node scripts/check-knip.mjs",
     "knip:baseline": "node scripts/check-knip.mjs --write-baseline",
     "e2e": "playwright test",

@@ -98,7 +98,7 @@ mutate-check min="72":
 
 # Código/dependência sem uso no web (knip, modo baseline versionado)
 knip:
-    cd apps/web && npm run knip:check
+    cd apps/web && npm run knip
 
 # SAST de seguranca (bandit)
 bandit:
