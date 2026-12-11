@@ -1,0 +1,7 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "entry": ["index.html", "src/main.tsx", "e2e/**/*.spec.ts", "e2e/global-setup.ts"],
+  "project": ["src/**/*.{ts,tsx}", "e2e/**/*.ts"],
+  "ignore": ["src/api/schema.d.ts"],
+  "ignoreDependencies": []
+}

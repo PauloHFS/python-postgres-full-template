@@ -96,6 +96,10 @@ typecheck:
 mutate-check min="72":
     cd apps/api && uv run --no-sync --with mutmut==3.10.0 python ../../scripts/check_mutation.py --fresh --min-score {{min}}
 
+# Código/dependência sem uso no web (knip, modo baseline versionado)
+knip:
+    cd apps/web && npm run knip:check
+
 # SAST de seguranca (bandit)
 bandit:
     cd apps/api && uv run bandit -r app --severity-level medium

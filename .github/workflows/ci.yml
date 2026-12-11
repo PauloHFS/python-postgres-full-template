@@ -206,6 +206,11 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run test
+
+      # Gate de código/dependência sem uso. Baseline versionado: barra só achado
+      # NOVO, o passivo já aceito fica em apps/web/knip-baseline.json.
+      - run: npm run knip:check
+
       - run: npm run build
 
       - name: Audit de dependencias de producao
