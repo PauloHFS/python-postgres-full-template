@@ -15,6 +15,10 @@ concurrency:
 permissions:
   contents: read
 
+# Fonte unica da versao do Semgrep: os jobs `backend` e `sast` herdam daqui.
+env:
+  SEMGREP_VERSION: "1.182.1"
+
 jobs:
   backend:
     name: backend (lint + type + test + sast)
@@ -49,7 +53,16 @@ jobs:
       - name: Security SAST (bandit)
         run: uv run bandit -r app --severity-level medium
 
+      # O binario do Semgrep precisa estar aqui: `tests/test_semgrep_rules.py`
+      # prova que cada regra do semgrep.yml reprova. Sem o binario ele virava
+      # `pytest.skip` e o gate das regras nunca era exercitado no CI.
+      # Versao herdada do env de workflow (fonte unica com o job `sast`).
+      - name: Instalar Semgrep (para o teste das regras)
+        run: uv tool install "semgrep==$SEMGREP_VERSION"
+
       - name: Test (pytest)
+        env:
+          SEMGREP_SEND_METRICS: "off"
         run: uv run pytest -q
 
   backend-integration:
@@ -127,7 +140,7 @@ jobs:
           version: "0.13.5"
 
       - name: Semgrep (regras locais, offline)
-        run: uvx semgrep@1.182.1 scan --config semgrep.yml --error apps/api/app apps/web/src apps/web/e2e
+        run: uvx semgrep@$SEMGREP_VERSION scan --config semgrep.yml --error apps/api/app apps/web/src apps/web/e2e
 
   mutation:
     name: mutation testing (mutmut nos modulos criticos)
