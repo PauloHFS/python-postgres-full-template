@@ -284,6 +284,16 @@ jobs:
         timeout-minutes: 5
         run: npm run e2e -- e2e/smoke.spec.ts e2e/auth-failure.spec.ts e2e/async-flow.spec.ts
 
+      # Publica trace do Playwright da tentativa que falhou (retries: 0,
+      # então toda falha é na primeira e única tentativa).
+      - name: Upload trace de falha
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-trace
+          path: apps/web/test-results/
+          retention-days: 3
+
   schema-sync:
     name: schema openapi -> web em sync
     runs-on: ubuntu-latest

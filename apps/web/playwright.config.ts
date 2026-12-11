@@ -17,10 +17,10 @@ export default defineConfig({
   workers: 1,
   reporter: 'list',
   timeout: 30_000,
-  retries: process.env.CI ? 1 : 0,
+  retries: 0,
   use: {
     baseURL,
-    trace: 'on-first-retry',
+    trace: 'retain-on-failure',
     headless: true,
   },
   // Só sobe o Vite quando o alvo é o dev server; se a SPA vem da API, não há o que subir.
