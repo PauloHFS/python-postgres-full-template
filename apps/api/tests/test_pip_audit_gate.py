@@ -43,11 +43,17 @@ def _run(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_gate_reprova_requirements_com_vulnerabilidade(tmp_path: Path) -> None:
+    """Reprova pelo MOTIVO certo: a CVE, não uma falha de rede ou resolução."""
     req = tmp_path / "requirements.txt"
     req.write_text(VULNERABLE_REQ, encoding="utf-8")
     res = _run(str(req))
-    assert res.returncode != 0, f"gate passou com pacote vulneravel:\n{res.stdout}"
-    assert "requests" in (res.stdout + res.stderr).lower()
+    saida = res.stdout + res.stderr
+    assert res.returncode != 0, f"gate passou com pacote vulneravel:\n{saida}"
+    # Identifica o achado esperado, não só "saiu diferente de zero".
+    assert "requests" in saida.lower(), f"saida sem o pacote esperado:\n{saida}"
+    assert "PYSEC" in saida or "CVE" in saida, (
+        f"gate reprovou sem identificar vulnerabilidade (rede/resolucao?):\n{saida}"
+    )
 
 
 def test_gate_reprova_requirements_inexistente(tmp_path: Path) -> None:
