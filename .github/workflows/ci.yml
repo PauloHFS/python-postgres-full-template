@@ -104,8 +104,12 @@ jobs:
           enable-cache: true
       - name: Sync deps de producao
         run: UV_PROJECT_ENVIRONMENT=.venv-audit uv sync --frozen --no-dev
-      - name: Audit (pip-audit)
-        run: uvx pip-audit@2.10.1 --path .venv-audit/lib/python3.13/site-packages
+      - name: Audit das dependencias de producao (pip-audit no export real)
+        # Audita o requirements que `uv export --no-dev` gera (a arvore que vai
+        # para a imagem), nao o site-packages do venv de sync -- que nao contem
+        # pip/setuptools. Falha se o export falhar ou vier truncado.
+        working-directory: .
+        run: bash scripts/check-pip-audit.sh
 
   sast:
     name: semgrep (regras do projeto)
