@@ -15,6 +15,10 @@ concurrency:
 permissions:
   contents: read
 
+# Fonte unica da versao do Semgrep: os jobs `backend` e `sast` herdam daqui.
+env:
+  SEMGREP_VERSION: "1.182.1"
+
 jobs:
   backend:
     name: backend (lint + type + test + sast)
@@ -49,7 +53,16 @@ jobs:
       - name: Security SAST (bandit)
         run: uv run bandit -r app --severity-level medium
 
+      # O binario do Semgrep precisa estar aqui: `tests/test_semgrep_rules.py`
+      # prova que cada regra do semgrep.yml reprova. Sem o binario ele virava
+      # `pytest.skip` e o gate das regras nunca era exercitado no CI.
+      # Versao herdada do env de workflow (fonte unica com o job `sast`).
+      - name: Instalar Semgrep (para o teste das regras)
+        run: uv tool install "semgrep==$SEMGREP_VERSION"
+
       - name: Test (pytest)
+        env:
+          SEMGREP_SEND_METRICS: "off"
         run: uv run pytest -q
 
   backend-integration:
@@ -104,8 +117,12 @@ jobs:
           enable-cache: true
       - name: Sync deps de producao
         run: UV_PROJECT_ENVIRONMENT=.venv-audit uv sync --frozen --no-dev
-      - name: Audit (pip-audit)
-        run: uvx pip-audit@2.10.1 --path .venv-audit/lib/python3.13/site-packages
+      - name: Audit das dependencias de producao (pip-audit no export real)
+        # Audita o requirements que `uv export --no-dev` gera (a arvore que vai
+        # para a imagem), nao o site-packages do venv de sync -- que nao contem
+        # pip/setuptools. Falha se o export falhar ou vier truncado.
+        working-directory: .
+        run: bash scripts/check-pip-audit.sh
 
   sast:
     name: semgrep (regras do projeto)
@@ -123,7 +140,7 @@ jobs:
           version: "0.13.5"
 
       - name: Semgrep (regras locais, offline)
-        run: uvx semgrep@1.182.1 scan --config semgrep.yml --error apps/api/app apps/web/src apps/web/e2e
+        run: uvx semgrep@$SEMGREP_VERSION scan --config semgrep.yml --error apps/api/app apps/web/src apps/web/e2e
 
   mutation:
     name: mutation testing (mutmut nos modulos criticos)

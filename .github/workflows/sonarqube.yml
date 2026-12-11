@@ -11,25 +11,37 @@ jobs:
   sonarqube:
     name: SonarQube Analysis
     runs-on: ubuntu-latest
+    env:
+      # Fonte unica com o ci.yml (jobs `backend` e `sast`): o mesmo pin de
+      # Semgrep para instalar o binario e para o scan das regras.
+      SEMGREP_VERSION: "1.182.1"
     if: ${{ vars.SONAR_ENABLED == 'true' }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # Necessario para o SonarQube ler o historico do Git
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+
+      # Mesmo motivo do job `backend` do ci.yml: o teste das regras do
+      # semgrep.yml falha (em vez de pular) quando o binário não existe, e
+      # este job carrega a suíte inteira. Versão única com o ci.yml.
+      - name: Instalar Semgrep (para o teste das regras)
+        run: uv tool install "semgrep==$SEMGREP_VERSION"
 
       - name: Backend tests & coverage
         working-directory: apps/api
+        env:
+          SEMGREP_SEND_METRICS: "off"
         run: |
           uv sync --locked
           uv run --with pytest-cov pytest --cov=app --cov-report=xml:coverage.xml tests
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .node-version
           cache: npm
@@ -43,7 +55,7 @@ jobs:
           npx vitest run --coverage --coverage.reporter=lcov
 
       - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@v8
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
