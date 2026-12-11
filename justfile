@@ -100,14 +100,17 @@ mutate-check min="72":
 bandit:
     cd apps/api && uv run bandit -r app --severity-level medium
 
+# Audit das dependencias de PRODUCAO do backend (export real, não o venv de sync)
+audit:
+    bash scripts/check-pip-audit.sh
+
 # Scan SAST com as regras do projeto (semgrep.yml); requer `pipx install semgrep`
 semgrep:
     SEMGREP_SEND_METRICS=off semgrep scan --config semgrep.yml --error apps/api/app apps/web/src apps/web/e2e
 
 # Audit de dependencias de producao do backend (pip-audit via uvx)
 api-audit:
-    cd apps/api && UV_PROJECT_ENVIRONMENT=.venv-audit uv sync --frozen --no-dev
-    cd apps/api && uvx pip-audit@2.10.1 --path .venv-audit/lib/python3.13/site-packages
+    bash scripts/check-pip-audit.sh
 
 # Roda tudo que o CI roda: tests/lint/typecheck/bandit/semgrep do back
 # + web typecheck/lint/audit + audit do back + schema + valida o docker compose
