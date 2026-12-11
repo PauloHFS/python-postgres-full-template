@@ -76,7 +76,40 @@ jobs:
           # Sem --omit=dev: audita a árvore completa (produção + dev).
           # O CI de PR usa --omit=dev + --audit-level=moderate;
           # aqui queremos visibilidade completa, sem teto de severidade.
-          npm audit
+          # `--json` só para extrair os achados e publicá-los no resumo do job:
+          # um vermelho sem a lista de achados obriga a abrir o log inteiro.
+          set +e
+          npm audit --json > /tmp/npm-audit.json
+          RC=$?
+          set -e
+          if [ -s /tmp/npm-audit.json ]; then
+            python3 - <<'PYEOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          try:
+              d = json.load(open("/tmp/npm-audit.json"))
+          except Exception:
+              print("## npm audit\n\nNão foi possível interpretar a saída JSON.\n")
+              raise SystemExit(0)
+          v = d.get("vulnerabilities") or {}
+          meta = (d.get("metadata") or {}).get("vulnerabilities") or {}
+          print("## npm audit — árvore completa (dev + prod)\n")
+          if not v:
+              print("Nenhuma vulnerabilidade relatada.\n")
+          else:
+              print("| Pacote | Severidade | Direto? | Via |")
+              print("|---|---|---|---|")
+              for nome, info in sorted(v.items(), key=lambda kv: str(kv[1].get("severity"))):
+                  via = info.get("via") or []
+                  via_txt = ", ".join(x for x in via if isinstance(x, str)) or "—"
+                  print(f"| {nome} | {info.get('severity')} | {'sim' if info.get('isDirect') else 'não'} | {via_txt} |")
+              print()
+              print("Totais: " + ", ".join(f"{k}={n}" for k, n in sorted(meta.items())) + "\n")
+          PYEOF
+          fi
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::npm audit encontrou vulnerabilidades (ver a tabela no resumo do job)."
+            exit "$RC"
+          fi
           echo "npm audit completo concluído sem vulnerabilidades"
 
   # --------------------------------------------------------------------------
@@ -89,11 +122,13 @@ jobs:
   # consegue bater em localhost:8000 normalmente.
   #
   # O spec de passkey (WebAuthn) exige origin http://localhost:5173 (Vite) e
-  # pula automaticamente quando E2E_BASE_URL=http://localhost:8000. Isso é
-  # esperado: a cerimônia WebAuthn real só funciona com o Vite como proxy.
+  # pula automaticamente quando E2E_BASE_URL=http://localhost:8000. Por isso o
+  # job abaixo se chama "exceto passkey": WebAuthn real só funciona com o Vite
+  # como proxy, e este job serve a SPA pela API. O passkey roda no job
+  # `e2e-passkey` (abaixo), que sobe o Vite.
   # --------------------------------------------------------------------------
   e2e-completo:
-    name: e2e completo contra stack real
+    name: e2e contra stack real (exceto passkey — exige origin do Vite)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -109,7 +144,9 @@ jobs:
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
 
-      - run: npm ci --prefix apps/web
+      - name: npm ci
+        working-directory: apps/web
+        run: npm ci
 
       # O compose com override sobe o stack e expõe as portas no host.
       # O .env.example fornece defaults suficientes para modo local.
@@ -192,6 +229,81 @@ jobs:
         run: docker compose -f docker-compose.yml -f docker-compose.override.yml down -v
 
   # --------------------------------------------------------------------------
+  # Job 2b — Passkey (WebAuthn) contra o Vite.
+  #
+  # A cerimônia WebAuthn real exige origin http://localhost:5173, e o backend
+  # valida `expected_origin == WEB_ORIGIN` (default http://localhost:5173). O
+  # Vite proxia /api -> :8000, então o stack precisa estar de pé e a SPA é
+  # servida pelo Vite, não pela API.
+  #
+  # É o único spec que não caberia no job acima; isolá-lo aqui mantém o
+  # `e2e-completo` honesto no nome.
+  # --------------------------------------------------------------------------
+  e2e-passkey:
+    name: e2e passkey contra o Vite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Restore cache dos browsers do Playwright
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Subir o stack (compose de prod + override local)
+        run: |
+          cp .env.example .env
+          docker compose -f docker-compose.yml -f docker-compose.override.yml up -d --build
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8000/api/v1/healthz >/dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          echo "::error::API não respondeu /api/v1/healthz em 60s"
+          docker compose -f docker-compose.yml -f docker-compose.override.yml logs api || true
+          exit 1
+
+      - name: npm ci
+        working-directory: apps/web
+        run: npm ci
+
+      # O Vite precisa escutar na 5173 e proxear /api -> :8000, o que é a
+      # configuração padrão do vite.config.ts deste repo.
+      - name: Passkey (Vite como origin)
+        working-directory: apps/web
+        env:
+          E2E_BASE_URL: http://localhost:5173
+        run: |
+          npx vite --port 5173 --strictPort &
+          VITE_PID=$!
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:5173 >/dev/null 2>&1 && break
+            sleep 1
+          done
+          npm run e2e -- e2e/passkey.spec.ts
+          code=$?
+          kill $VITE_PID 2>/dev/null || true
+          exit $code
+
+      - name: Cleanup do compose
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.override.yml down -v
+
+  # --------------------------------------------------------------------------
   # Job 3 — Auditoria de lockfile/instalação via Socket Firewall.
   #
   # O Socket Firewall Free (sfw) audita a instalação em tempo real,
@@ -252,7 +364,7 @@ jobs:
   resumo:
     name: resumo semanal
     runs-on: ubuntu-latest
-    needs: [dependencias, e2e-completo, lockfile]
+    needs: [dependencias, e2e-completo, e2e-passkey, lockfile]
     if: always()
     timeout-minutes: 5
     permissions:
@@ -270,11 +382,13 @@ jobs:
           # needs.*.result: 'success' | 'failure' | 'skipped' | 'cancelled'
           DEPS_RESULT="${{ needs.dependencias.result }}"
           E2E_RESULT="${{ needs.e2e-completo.result }}"
+          PASSKEY_RESULT="${{ needs.e2e-passkey.result }}"
           LOCK_RESULT="${{ needs.lockfile.result }}"
 
           FAILED=""
           if [ "$DEPS_RESULT" != "success" ]; then FAILED="$FAILED dependencias"; fi
           if [ "$E2E_RESULT" != "success" ]; then FAILED="$FAILED e2e-completo"; fi
+          if [ "$PASSKEY_RESULT" != "success" ]; then FAILED="$FAILED e2e-passkey"; fi
           if [ "$LOCK_RESULT" != "success" ]; then FAILED="$FAILED lockfile"; fi
 
           {
@@ -283,7 +397,8 @@ jobs:
             echo "| Job | Resultado |"
             echo "| --- | --- |"
             echo "| dependências (dev+prod) | $DEPS_RESULT |"
-            echo "| e2e completo (stack real) | $E2E_RESULT |"
+            echo "| e2e contra stack real (exceto passkey) | $E2E_RESULT |"
+            echo "| e2e passkey contra o Vite | $PASSKEY_RESULT |"
             echo "| lockfile (Socket Firewall) | $LOCK_RESULT |"
             echo
             if [ -n "$FAILED" ]; then
@@ -319,6 +434,11 @@ jobs:
             gh issue comment "$EXISTING" --body "$BODY"
           else
             echo "Criando nova issue com label semanal"
+            # A label pode nao existir ainda neste repo (template novo). Sem ela,
+            # `gh issue create --label` falha e o relatorio se perde.
+            gh label create semanal \
+              --color ededed \
+              --description "Relatorio da verificacao semanal" 2>/dev/null || true
             gh issue create \
               --title "Verificação semanal: falha detectada" \
               --body "$BODY" \
