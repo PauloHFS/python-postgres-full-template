@@ -139,23 +139,6 @@ async def fetch_user_password_hash(session: AsyncSession, user_id: UUID) -> str 
     return cast(str, row["password_hash"])
 
 
-async def fetch_user_totp_secret_enc(session: AsyncSession, user_id: UUID) -> bytes | None:
-    """Busca `totp_secret_enc` sob demanda."""
-    row = (
-        (
-            await session.execute(
-                text("SELECT totp_secret_enc FROM user_pii WHERE user_id = :uid"),
-                {"uid": user_id},
-            )
-        )
-        .mappings()
-        .first()
-    )
-    if row is None or row["totp_secret_enc"] is None:
-        return None
-    return bytes(row["totp_secret_enc"])
-
-
 async def get_session_context(request: Request, session: DB) -> SessionContext:
     """Resolve sessão, usuário, PII Vault e org ativa numa única query."""
     token = request.cookies.get(settings.effective_session_cookie_name)
