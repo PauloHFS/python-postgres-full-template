@@ -152,4 +152,4 @@ Em uma VPS única com Docker, o arquivo [`docker-compose.yml`](../docker-compose
 - **Rotação de `SECRET_KEY`**: defina `SECRET_KEY_PREVIOUS` com a chave antiga e `SECRET_KEY` com a nova, execute `python -m app.cli rotate-encryption-keys --dry-run` e depois `python -m app.cli rotate-encryption-keys` para re-cifrar `user_pii.totp_secret_enc` e `dead_letters.payload.replay_enc` antes de remover `SECRET_KEY_PREVIOUS`.
 - **Validação rápida**:
   - `GET /api/v1/healthz` responde `{"status":"ok","db":true}`
-  - Login, registro e `/api/v1/config` retornam headers `Strict-Transport-Security`, `Content-Security-Policy` e cookie `HttpOnly; Secure` (`__Host-<slug>_session`).
+  - Login, registro e `/api/v1/config` retornam headers `Strict-Transport-Security`, `Content-Security-Policy` e cookie `HttpOnly; Secure` (`__Host-<slug>_session`). Em rollout de CSP com `CSP_REPORT_ONLY=true` o header vem como `Content-Security-Policy-Report-Only` — ver [`docs/csp.md`](csp.md).

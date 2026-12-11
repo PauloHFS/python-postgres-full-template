@@ -175,6 +175,9 @@ class Settings(BaseSettings):
     sentry_traces_sample_rate: float = 0.0
     # Origens extras opcionais (separadas por espaço) para `connect-src` na CSP de prod.
     csp_connect_src: str | None = None
+    # Ligado: header `Content-Security-Policy-Report-Only` (violações só são reportadas,
+    # nada bloqueia). Desligado (default): `Content-Security-Policy`, aplicado de fato.
+    csp_report_only: bool = False
 
     @field_validator("secret_key_previous", mode="before")
     @classmethod
