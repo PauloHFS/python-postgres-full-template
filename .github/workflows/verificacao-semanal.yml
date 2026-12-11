@@ -60,7 +60,27 @@ jobs:
       - name: pip-audit (árvore completa)
         # O script é a fonte da verdade; aceita um requirements.txt como $1.
         # Mesma versão do CI de PR (pip-audit@2.10.1), embutida no script.
-        run: bash scripts/check-pip-audit.sh /tmp/requirements-full.txt
+        # Publica a lista de achados no resumo do job: um vermelho sem a lista
+        # obriga a abrir o log para saber o que vazou.
+        run: |
+          set +e
+          bash scripts/check-pip-audit.sh /tmp/requirements-full.txt > /tmp/pip-audit.out 2>&1
+          RC=$?
+          set -e
+          cat /tmp/pip-audit.out
+          {
+            echo "## pip-audit — árvore completa (dev + prod)"
+            echo
+            echo '```'
+            # Filtra o ruído de progresso; mantém as linhas de achado
+            # (formato: nome  versao  ID  fix) e mensagens de erro.
+            grep -E "PYSEC|CVE|GHSA|[[:space:]]+[0-9]+\.[0-9]" /tmp/pip-audit.out | head -50 \
+              || echo "nenhuma linha de vulnerabilidade na saída"
+            echo '```'
+            echo
+            echo "exit code do gate: \`$RC\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$RC"
 
       # --- npm audit completo (dev + prod) ---
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -212,9 +232,9 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
 
-      # Suíte completa: todos os 10 specs contra a SPA servida pela API em :8000.
-      # Passkey pula automaticamente (exige origin :5173 do Vite).
-      - name: E2E completo (toda a suíte)
+      # 9 dos 10 specs contra a SPA servida pela API em :8000. O décimo
+      # (passkey) exige origin :5173 do Vite e roda no job `e2e-passkey`.
+      - name: E2E contra stack real (exceto passkey)
         timeout-minutes: 10
         working-directory: apps/web
         env:
@@ -262,6 +282,13 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
 
+      - name: npm ci
+        working-directory: apps/web
+        run: npm ci
+
+      # DEPOIS do npm ci de propósito: `npx playwright` resolve a versão pinada
+      # no lockfile do projeto. Antes do npm ci, o npx baixa a latest do registry
+      # e o browser instalado pode não casar com o que os testes esperam.
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
 
@@ -276,10 +303,6 @@ jobs:
           echo "::error::API não respondeu /api/v1/healthz em 60s"
           docker compose -f docker-compose.yml -f docker-compose.override.yml logs api || true
           exit 1
-
-      - name: npm ci
-        working-directory: apps/web
-        run: npm ci
 
       # O Vite precisa escutar na 5173 e proxear /api -> :8000, o que é a
       # configuração padrão do vite.config.ts deste repo.
@@ -366,6 +389,12 @@ jobs:
     runs-on: ubuntu-latest
     needs: [dependencias, e2e-completo, e2e-passkey, lockfile]
     if: always()
+    # Duas execuções não podem abrir duas issues: o workflow_dispatch manual no
+    # mesmo dia que o schedule veria a listagem vazia duas vezes. A fila
+    # serializa; sem cancel-in-progress para não matar um relatório em curso.
+    concurrency:
+      group: verificacao-semanal-resumo
+      cancel-in-progress: false
     timeout-minutes: 5
     permissions:
       contents: read
