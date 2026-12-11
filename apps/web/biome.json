@@ -3,7 +3,13 @@
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true, "root": "../.." },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!**/src/api/schema.d.ts", "!**/public"]
+    "includes": [
+      "**",
+      "!**/src/api/schema.d.ts",
+      "!**/public",
+      "!**/scripts/*.mjs",
+      "!**/knip-baseline.json"
+    ]
   },
   "formatter": {
     "enabled": true,
