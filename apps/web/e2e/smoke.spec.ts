@@ -62,3 +62,5 @@ test('404 renderiza a página NotFound', async ({ page }) => {
   await expect(page.getByRole('heading', { name: /página não encontrada/i })).toBeVisible()
   await expect(page).toHaveURL(/\/rota-que-nao-existe$/)
 })
+
+test('falha deliberada para provar o gate', async () => { expect(1).toBe(2) })
