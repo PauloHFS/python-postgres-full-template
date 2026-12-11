@@ -22,6 +22,9 @@ API_DIR="$REPO_ROOT/apps/api"
 PIP_AUDIT_VERSION="${PIP_AUDIT_VERSION:-2.10.1}"
 
 REQ="${1:-}"
+# Guardado para distinguir "exportamos do projeto" (precisa de dezenas de
+# pacotes) de "recebemos um requirements explicito" (pode ser pequeno).
+REQ_EH_EXPORT=""
 
 cleanup() {
     if [[ -n "${TMP_REQ:-}" && -f "${TMP_REQ:-}" ]]; then rm -f "$TMP_REQ"; fi
@@ -30,6 +33,7 @@ trap cleanup EXIT
 
 if [[ -z "$REQ" ]]; then
     TMP_REQ="$(mktemp)"
+    REQ_EH_EXPORT=1
     echo "==> Exportando a arvore de producao (uv export --no-dev)"
     if ! (cd "$API_DIR" && uv export --no-dev --frozen --format requirements-txt -o "$TMP_REQ" >/dev/null); then
         echo "::error::falha ao exportar as dependencias de producao (uv export)."
@@ -48,7 +52,7 @@ fi
 # Dezenas de pacotes e o esperado quando exportamos do projeto; um requirements
 # passado explicitamente (fixture de teste, lista curada) pode ser pequeno.
 PKGS="$(grep -cE '^[A-Za-z0-9]' "$REQ" || true)"
-if [[ -z "${1:-}" && "${PKGS:-0}" -lt 10 ]]; then
+if [[ -n "$REQ_EH_EXPORT" && "${PKGS:-0}" -lt 10 ]]; then
     echo "::error::export com apenas $PKGS pacote(s); esperado dezenas."
     echo "Export truncado nao e auditoria: reprovando."
     exit 1
