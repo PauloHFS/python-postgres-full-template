@@ -62,6 +62,10 @@ jobs:
         # Mesma versão do CI de PR (pip-audit@2.10.1), embutida no script.
         # Publica a lista de achados no resumo do job: um vermelho sem a lista
         # obriga a abrir o log para saber o que vazou.
+        # NÃO sai com erro aqui: uma vulnerabilidade no Python não pode impedir a
+        # auditoria do JavaScript na mesma execução. O veredito do job é dado no
+        # último step, que falha se qualquer auditoria falhou.
+        id: pip_audit
         run: |
           set +e
           bash scripts/check-pip-audit.sh /tmp/requirements-full.txt > /tmp/pip-audit.out 2>&1
@@ -80,7 +84,7 @@ jobs:
             echo
             echo "exit code do gate: \`$RC\`"
           } >> "$GITHUB_STEP_SUMMARY"
-          exit "$RC"
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
 
       # --- npm audit completo (dev + prod) ---
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -90,6 +94,7 @@ jobs:
           cache-dependency-path: apps/web/package-lock.json
 
       - name: npm audit completo (dev+prod)
+        id: npm_audit
         working-directory: apps/web
         run: |
           npm ci
@@ -128,9 +133,23 @@ jobs:
           fi
           if [ "$RC" -ne 0 ]; then
             echo "::error::npm audit encontrou vulnerabilidades (ver a tabela no resumo do job)."
-            exit "$RC"
           fi
-          echo "npm audit completo concluído sem vulnerabilidades"
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+
+      # Veredito do job: roda sempre, depois das duas auditorias. Falha se
+      # qualquer uma falhou, mas só DEPOIS de as duas terem rodado — uma não
+      # pode esconder a outra.
+      - name: Veredito da auditoria de dependências
+        if: always()
+        run: |
+          PY="${{ steps.pip_audit.outputs.rc }}"
+          NPM="${{ steps.npm_audit.outputs.rc }}"
+          echo "pip-audit: $PY | npm audit: $NPM" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${PY:-0}" != "0" ] || [ "${NPM:-0}" != "0" ]; then
+            echo "::error::auditoria de dependências reprovada (pip-audit=$PY, npm audit=$NPM)."
+            exit 1
+          fi
+          echo "ambas as auditorias passaram (pip-audit e npm audit)"
 
   # --------------------------------------------------------------------------
   # Job 2 — Suíte e2e completa contra o stack real.
