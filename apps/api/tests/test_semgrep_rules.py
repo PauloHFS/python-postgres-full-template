@@ -43,6 +43,22 @@ def _find_semgrep() -> str | None:
     return str(candidate) if candidate.is_file() else None
 
 
+def _require_semgrep() -> str:
+    """Falha em vez de pular: sem o binário o gate das regras não é exercitado.
+
+    `skip` aqui escondia exatamente o problema que este teste existe para
+    pegar — as regras do `semgrep.yml` nunca eram provadas no CI.
+    """
+    semgrep_bin = _find_semgrep()
+    if semgrep_bin is None:
+        pytest.fail(
+            "semgrep não encontrado no PATH: o teste das regras do semgrep.yml "
+            "não pode ser provado. Instale com `uv tool install "
+            "semgrep==${SEMGREP_VERSION:-1.182.1}` (o CI instala no job backend)."
+        )
+    return semgrep_bin
+
+
 def test_semgrep_yml_contains_all_expected_rules_as_errors() -> None:
     text = SEMGREP_CONFIG.read_text(encoding="utf-8")
     rule_ids = set(re.findall(r"^\s*-\s+id:\s+([a-z0-9-]+)\s*$", text, flags=re.MULTILINE))
@@ -84,9 +100,7 @@ def _scan_temp_tree(semgrep_bin: str, root: Path) -> dict[str, set[str]]:
 
 
 def test_semgrep_new_rules_positive_and_negative(tmp_path: Path) -> None:
-    semgrep_bin = _find_semgrep()
-    if semgrep_bin is None:
-        pytest.skip("semgrep não instalado no ambiente")
+    semgrep_bin = _require_semgrep()
 
     files: dict[str, str] = {
         "apps/api/app/services/bad_service.py": (
