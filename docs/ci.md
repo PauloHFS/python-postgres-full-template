@@ -49,8 +49,24 @@ estrutural (arquivo separado), não uma convenção. Vermelho ali é informaçã
 
 ## No deploy — nem passa pelo CI de PR
 
-`deploy.yml` publica a imagem no GHCR com **SBOM SPDX (Syft)** e **assinatura
-keyless (Cosign/OIDC)**. Não é gate; é artefato de release.
+`deploy.yml` publica a imagem no GHCR e deixa dois artefatos ligados a ela, ambos
+keyless (OIDC, sem chave de assinatura guardada em secret):
+
+| Comando no workflow | O que produz | O que ele responde |
+|---|---|---|
+| `cosign sign` | assinatura da imagem | "esta imagem foi publicada por este workflow" |
+| `cosign attest --type spdxjson --predicate sbom.spdx.json` | **atestação SPDX** | "esta imagem foi construída a partir *deste* SBOM, neste commit" |
+
+O SBOM é gerado antes pelo Syft (`syft "$IMAGE" -o spdx-json=sbom.spdx.json`) e
+fica também como artefato do run.
+
+A atestação não é redundante com a assinatura: uma política de admissão que exige
+procedência das dependências usa `cosign verify-attestation`, e a assinatura sozinha
+não responde isso. Quem deriva o template e troca o Syft por outro gerador precisa
+manter `--type spdxjson` casando com o formato emitido — senão a atestação sai com um
+predicado que ninguém consegue verificar.
+
+Não é gate; é artefato de release.
 
 ## Deliberadamente fora
 
