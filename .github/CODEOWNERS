@@ -1,0 +1,23 @@
+# CODEOWNERS
+#
+# O template é mantido por uma pessoa só (PauloHFS). O objetivo deste arquivo
+# não é distribuir responsabilidade: é impedir que um PR que não é dele (bot,
+# agente com token, colaborador novo) altere os arquivos que DEFINEM os gates
+# sem que ele aprove.
+#
+# Pares com `.github/rulesets` (require_code_owner_review: true). O bypass do
+# admin está em `pull_request`, não em `always`: contorna a exigência de abrir
+# PR, não a de revisão.
+
+# Default: dono do repo.
+* @PauloHFS
+
+# Os gates em si. Mudar qualquer um destes pode afrouxar a verificação inteira.
+/.github/workflows/        @PauloHFS
+/.github/CODEOWNERS        @PauloHFS
+/.pre-commit-config.yaml   @PauloHFS
+/semgrep.yml               @PauloHFS
+/sonar-project.properties  @PauloHFS
+/scripts/check_mutation.py @PauloHFS
+/scripts/check-schema-sync.sh @PauloHFS
+/apps/api/tests/test_semgrep_rules.py @PauloHFS
