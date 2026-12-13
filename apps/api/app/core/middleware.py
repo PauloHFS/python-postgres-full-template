@@ -186,13 +186,23 @@ class SecurityHeadersMiddleware:
                         getattr(settings, "sentry_dsn", None),
                     )
                     # report-only não é um header "extra": é a mesma política com header
-                    # diferente. Emitir os dois faria o browser aplicar o enforce.
+                    # diferente. Emitir os dois faria o browser aplicar o enforce. E
+                    # `setdefault` sozinho não basta: se a rota já tiver definido o
+                    # header oposto, ele sobreviveria e a configuração viraria decorativa.
+                    # Por isso o oposto é removido ANTES de definir o escolhido.
                     csp_header = (
                         "Content-Security-Policy-Report-Only"
                         if getattr(settings, "csp_report_only", False)
                         else "Content-Security-Policy"
                     )
-                    headers.setdefault(csp_header, csp)
+                    csp_oposto = (
+                        "Content-Security-Policy"
+                        if csp_header.endswith("-Report-Only")
+                        else "Content-Security-Policy-Report-Only"
+                    )
+                    if csp_oposto in headers:
+                        del headers[csp_oposto]
+                    headers[csp_header] = csp
                 if path.startswith("/assets/") and message.get("status") == 200:
                     headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
             await send(message)

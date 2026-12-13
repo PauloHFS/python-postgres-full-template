@@ -265,10 +265,16 @@ async def test_non_prod_never_emits_csp_even_in_report_only_mode(
     assert "content-security-policy-report-only" not in headers
 
 
-async def test_report_only_header_respects_upstream_header_override(
+async def test_middleware_tem_precedencia_sobre_header_da_rota(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Se a app já definiu o header, o middleware não sobrescreve (setdefault)."""
+    """O middleware é a fonte da verdade da CSP, não a rota.
+
+    Antes isto era um `setdefault` "que respeita override" -- e era o bug: a rota
+    definia o header e o middleware deixava passar, então a configuração de CSP
+    ficava desligada por uma rota. Nenhuma rota deve poder afrouxar a CSP sem
+    alterar esta config.
+    """
     monkeypatch.setattr(middleware, "settings", SimpleNamespace(is_prod=True, csp_report_only=True))
 
     async def app_with_header(_scope: Any, _receive: Any, send: Any) -> None:
@@ -283,7 +289,63 @@ async def test_report_only_header_respects_upstream_header_override(
 
     _, headers = await _run_asgi(SecurityHeadersMiddleware(app_with_header))
 
-    assert headers["content-security-policy-report-only"] == "default-src 'none'"
+    # O valor vem da config (build_csp_policy), nao da rota.
+    assert headers["content-security-policy-report-only"] != "default-src 'none'"
+    assert "frame-ancestors 'none'" in headers["content-security-policy-report-only"]
+
+
+async def test_report_only_remove_enforce_setado_pela_rota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ligado o report-only, um `Content-Security-Policy` já posto não pode sobreviver.
+
+    Este é o bug que o `setdefault` escondia: a rota define o header enforce, o
+    middleware adiciona o report-only por cima, e o browser continua aplicando a
+    política bloqueante -- o modo de relatório vira decorativo sem nenhum erro.
+    """
+    monkeypatch.setattr(middleware, "settings", SimpleNamespace(is_prod=True, csp_report_only=True))
+
+    async def app_with_enforce_header(_scope: Any, _receive: Any, send: Any) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-security-policy", b"default-src 'none'")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    _, headers = await _run_asgi(SecurityHeadersMiddleware(app_with_enforce_header))
+
+    assert "content-security-policy" not in headers, (
+        "rota definiu o header enforce e o modo report-only deveria remove-lo; "
+        f"o browser aplicaria a politica bloqueante. headers={headers}"
+    )
+    assert "content-security-policy-report-only" in headers
+
+
+async def test_enforce_remove_report_only_setado_pela_rota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """O inverso: no modo enforce, o header report-only da rota tem de sair."""
+    monkeypatch.setattr(
+        middleware, "settings", SimpleNamespace(is_prod=True, csp_report_only=False)
+    )
+
+    async def app_with_report_only_header(_scope: Any, _receive: Any, send: Any) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-security-policy-report-only", b"default-src 'none'")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    _, headers = await _run_asgi(SecurityHeadersMiddleware(app_with_report_only_header))
+
+    assert "content-security-policy-report-only" not in headers
+    assert "content-security-policy" in headers
 
 
 # ---------------------------------------------------------------------------
